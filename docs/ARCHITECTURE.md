@@ -1,0 +1,283 @@
+# InputLink — Arquitectura y diseño
+
+> Control remoto de teclado y mouse para gaming en LAN. Solo eventos de entrada:
+> sin video, audio ni portapapeles. Un binario, dos roles: `inputlink client` /
+> `inputlink host`.
+
+## 1. Workspace
+
+```
+inputlink/
+├── Cargo.toml                 # workspace + perfil release (lto=fat, cgu=1, opt=3)
+├── crates/
+│   ├── core/      (inputlink-core)     eventos, KeyCode HID, tabla HID↔evdev↔Win↔mac,
+│   │                                   codec binario, estado de teclas presionadas,
+│   │                                   acumulador de sensibilidad subpíxel
+│   ├── net/       (inputlink-net)      sesiones (máquinas de estado puras, sin I/O),
+│   │                                   canal confiable, anti-replay, heartbeat,
+│   │                                   cifrado (Null / Noise), hilos UDP
+│   ├── hotkeys/   (inputlink-hotkeys)  parser "ctrl+alt+space" y matcher
+│   ├── platform/  (inputlink-platform) traits InputCapture / InputInjector,
+│   │                                   backends linux/windows/macos + prioridad de hilos
+│   └── app/       (inputlink)          CLI clap, config TOML, orquestación, bench
+└── docs/
+```
+
+Regla de dependencias: `core` no depende de nada del workspace. `net` y `hotkeys`
+dependen solo de `core`. `platform` depende de `core`. `app` depende de todos.
+La lógica de protocolo (sesiones) es **pura**: recibe `now` como parámetro y
+devuelve acciones; así se testea de forma determinista sin sockets ni relojes.
+
+## 2. Hilos y flujo de datos
+
+```
+                     CLIENTE (controller)                                   HOST (target)
+ ┌──────────────────────────────────────────────────────────┐   ┌───────────────────────────────────────┐
+ │                                                          │   │                                       │
+ │  [HW mouse/teclado]                                      │   │                                       │
+ │        │                                                 │   │                                       │
+ │        ▼                                                 │   │                                       │
+ │  ┌─────────────────────┐  prioridad alta                 │   │  ┌─────────────────────────────────┐  │
+ │  │ hilo CAPTURA        │  Linux: poll() sobre evdev      │   │  │ hilo HOST (único, prioridad     │  │
+ │  │ (bloqueante, nativo)│  Win:   GetMessage (RawInput +  │   │  │ alta, bloqueante en recv)       │  │
+ │  │                     │         hooks LL)               │   │  │                                 │  │
+ │  │  ├ hotkeys (local)  │  mac:   CFRunLoop (CGEventTap)  │   │  │ recv_from ─► open(AEAD) ─►      │  │
+ │  │  ├ sensibilidad +   │                                 │   │  │ anti-replay ─► decode ─►        │  │
+ │  │  │ residuo subpíxel │                                 │   │  │ diff acumulados ─► INYECTAR     │  │
+ │  │  └ grab/lock        │                                 │   │  │ (uinput / SendInput /           │  │
+ │  └─────────┬───────────┘                                 │   │  │  CGEventPost)                   │  │
+ │            │ crossbeam bounded (array, sin heap por msg) │   │  │ PressedState (teclas abajo)     │  │
+ │            ▼                                             │   │  │ ACK + PONG + PING ──────────┐   │  │
+ │  ┌─────────────────────┐        UDP (AEAD)               │   │  │ timeout 400 ms ⇒ release all│   │  │
+ │  │ hilo TX (dueño de   │ ───────────────────────────────────────►                           │   │  │
+ │  │ ClientSession)      │                                 │   │  └─────────────────────────────┼───┘  │
+ │  │  ├ coalescing       │                                 │   │                                │      │
+ │  │  ├ cola confiable   │◄──┐                             │   │                                │      │
+ │  │  ├ retransmisión    │   │ crossbeam (ACK/PONG)        │   │                                │      │
+ │  │  └ heartbeat        │   │                             │   │                                │      │
+ │  └─────────────────────┘   │                             │   │                                │      │
+ │  ┌─────────────────────┐   │                             │   │                                │      │
+ │  │ hilo RX (recv)      │───┘◄───────────────────────────────────────────────────────────────────┘      │
+ │  └─────────────────────┘                                 │   │                                       │
+ │  [hilo main: CLI, config, señales, reconexión, mDNS]     │   │  [hilo main: CLI, config, señales]    │
+ └──────────────────────────────────────────────────────────┘   └───────────────────────────────────────┘
+```
+
+* **Cliente: 3 hilos calientes.** Captura → canal → TX. RX solo recibe ACK/PONG y
+  los reenvía por el mismo canal, así **un solo hilo es dueño del estado de
+  sesión** (sin `Mutex`). El canal es `crossbeam_channel::bounded` (buffer de
+  array preasignado: enviar un mensaje no asigna heap).
+* **Host: 1 hilo caliente.** Recibe, descifra e inyecta en el mismo hilo. Cero
+  saltos entre hilos, cero locks. El timeout de lectura del socket (50 ms) hace
+  de reloj para heartbeat y detección de caída.
+* **Sin runtime async.** No hay tokio en ningún lado: mDNS (`mdns-sd`) tiene su
+  propio hilo y no necesita runtime.
+* **Modo ultra low latency (opcional, explícito):** el hilo TX hace spin con
+  `try_recv` en lugar de bloquear (ahorra ~5–20 µs de wake-up del futex a costa
+  de un núcleo al 100 %). El host puede usar socket no bloqueante + spin.
+
+## 3. Decisiones clave y trade-offs
+
+### 3.1 UDP propio vs QUIC (`quinn`)
+
+| | UDP propio | QUIC (quinn) |
+|---|---|---|
+| Runtime | hilos nativos bloqueantes | requiere tokio (o manejar `quinn-proto` a mano) → viola "sin async en la ruta crítica" |
+| Overhead por paquete | 12 B header + 16 B tag | ~20–30 B header corto + framing de datagram/stream + tag |
+| Control de congestión | ninguno (no hace falta: <3 Mbps a 8 kHz) | Cubic/NewReno, pacing: puede **retrasar** paquetes |
+| Teclas confiables | redundancia + ACK acumulado: una pérdida se recupera con el **siguiente** paquete, sin esperar RTO | retransmisión por detección de pérdida (≥1 RTT + umbral) |
+| Seguridad | Noise (snow), ~200 líneas propias | TLS 1.3 integrado, certificados |
+| Complejidad | moderada, toda nuestra | baja en código, alta en dependencias |
+
+**Elección: UDP propio.** El tráfico es minúsculo, en LAN, y lo que importa es la
+cola de latencia (p99.9), no el throughput. QUIC aporta control de congestión y
+multiplexado que acá no sirven y obligan a un runtime async. La Fase 2 incluye
+el benchmark de loopback (p50/p99/p99.9) del transporte propio; la comparación
+con quinn va como herramienta aparte (`tools/quic-bench`, fuera del workspace
+para no arrastrar tokio) si se quiere el número lado a lado.
+
+### 3.2 Canal confiable: redundancia + ACK acumulado
+
+Los eventos confiables (teclas, botones, control) tienen `rseq: u32`
+consecutivo. El emisor guarda los no confirmados (máx. 64) y **cada paquete que
+sale lleva el rango contiguo completo de no confirmados** (4 B por evento). El
+receptor entrega los de `rseq > entregado` en orden y responde con ACK
+acumulado. Consecuencias:
+
+* No hace falta buffer de reordenamiento: el rango siempre es contiguo.
+* Una pérdida se repara con el próximo paquete (de mouse, de tecla o de
+  heartbeat), no con un timeout. Si no hay tráfico, el retransmisor reenvía a
+  los `RTO = clamp(2·srtt, 2 ms, 50 ms)`.
+* Costo: en el peor caso (64 teclas sin ACK) el paquete pesa ~290 B. Normal: 1–3 eventos.
+
+### 3.3 Movimiento: acumulados en vez de deltas
+
+El paquete de movimiento no lleva `dx,dy` sino los **totales acumulados**
+(`cum_dx, cum_dy`, `i32` con wrapping) desde el inicio de la sesión. El host
+inyecta `cum_actual − cum_anterior`. Si se pierde un paquete, el siguiente trae
+el movimiento perdido incluido; si llega uno viejo desordenado (número de
+paquete menor), se descarta. **Recuperación de pérdidas gratis, sin reintentos
+ni estado extra.** La rueda usa el mismo esquema (unidades de 1/120 de muesca).
+
+### 3.4 Coalescing
+
+`coalesce_us = 0` (por defecto): cada evento de movimiento sale en su propio
+paquete. Con `coalesce_us = N`: **flanco de subida + cola**: el primer evento
+tras ≥N µs de silencio sale inmediatamente (latencia 0 añadida al empezar a
+mover), los siguientes se acumulan y salen como mucho uno cada N µs (el hilo TX
+usa `recv_timeout(deadline)`). Un evento confiable (clic) fuerza el envío del
+movimiento pendiente en el mismo paquete, movimiento primero, para que el clic
+caiga donde corresponde.
+
+Números: mouse 8000 Hz sin coalescing ≈ 8000 pps × 65 B (IP+UDP+37) ≈ 4,2 Mbps.
+Irrelevante en Ethernet; en Wi-Fi conviene `coalesce_us = 1000`.
+
+### 3.5 Sensibilidad sin aceleración
+
+El cliente aplica `out = raw × sens + residuo`, envía `trunc(out)` y guarda el
+residuo fraccionario (`f64`), así 1000 cuentas a 0,5 dan exactamente 500 y
+sens 0,3 no pierde movimiento lento. Los deltas son crudos (evdev REL_X/Y,
+Raw Input `lLastX/Y`, IOHID en macOS) y el host los inyecta como relativos puros.
+
+### 3.6 Threading y prioridad
+
+| SO | Hilos calientes |
+|---|---|
+| Linux | `SCHED_FIFO` prio 50 si hay `CAP_SYS_NICE`/rtprio; si no, `nice -10`/sin cambio, con aviso |
+| Windows | `THREAD_PRIORITY_TIME_CRITICAL` + MMCSS "Games" (`AvSetMmThreadCharacteristicsW`) opcional |
+| macOS | `pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE)` |
+
+### 3.7 Seguridad (Fase 7)
+
+Patrón **`Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s`** (crate `snow`).
+
+* Cada máquina tiene un par estático X25519 persistente.
+* El emparejamiento usa una **clave de emparejamiento de 128 bits** que el host
+  genera y muestra (`inputlink pair`, 26 caracteres base32 en grupos) y el
+  cliente tipea una vez. PSK = BLAKE2s("inputlink-psk-v1" ‖ código).
+* Tras el primer handshake exitoso, ambos fijan (pin) la clave estática del otro
+  (como `known_hosts` de SSH). Un host **descarta** todo paquete de datos que no
+  pertenezca a una sesión Noise completada con un cliente emparejado.
+* **Por qué no un PIN de 6 dígitos:** con un PSK de baja entropía, un atacante
+  activo que hace MITM obtiene un mensaje con el que puede probar el millón de
+  PINs offline en milisegundos. Un PIN corto seguro necesita un PAKE
+  (SPAKE2/CPace) — otra dependencia. Propuesta: código de 128 bits (seguro y sin
+  dependencias extra); si querés PIN corto, se agrega `spake2` justificado.
+* Transporte: `StatelessTransportState` de snow con **nonce explícito = número
+  de paquete** (u64 en el header). Ese número sirve además de anti-replay
+  (ventana deslizante de 128 bits) y de orden del movimiento. El header no es
+  AD explícito, pero queda autenticado implícitamente: alterar el nonce o la
+  sesión hace fallar el tag.
+* Costo esperado: ChaCha20-Poly1305 sobre ~40 B ≈ 0,2–0,5 µs por paquete. Se mide
+  (`cargo bench -p inputlink-net`, cipher Null vs Noise).
+
+### 3.8 Robustez
+
+* `PressedState` en el host (bitset de 256 teclas HID + 16 botones). Se liberan
+  todas en: timeout de heartbeat (400 ms), `LEAVE`, `RELEASE_ALL`, `BYE`,
+  cambio de sesión, `Drop` del inyector y SIGINT/SIGTERM.
+* Cliente: guard RAII que libera grab, `ClipCursor`, cursor oculto y
+  `CGAssociateMouseAndMouseCursorPosition` en `Drop`, en el hook de pánico
+  (`std::panic::set_hook`) y en señales (`ctrlc` crate con feature `termination`,
+  que en Windows usa `SetConsoleCtrlHandler`).
+* Tecla de pánico procesada **antes** que cualquier otra lógica en el hilo de
+  captura.
+* Cambio de control "al soltar": al disparar el toggle, el grab se aplica cuando
+  se sueltan todas las teclas, para no dejar teclas trabadas en el SO local.
+* Reconexión con backoff exponencial (50 ms → 2 s, con jitter).
+* Hilos calientes sin `unwrap`/`expect`/indexado que pueda paniquear: errores
+  se cuentan y se loguean fuera de la ruta crítica.
+
+## 4. Formato binario (todo little-endian)
+
+### 4.1 Header externo (en claro) — 12 bytes
+
+| Offset | Tamaño | Campo | Notas |
+|---|---|---|---|
+| 0 | 1 | `version` | `0x01` |
+| 1 | 1 | `kind` | `0x01` HS1, `0x02` HS2, `0x03` HS3, `0x10` DATA |
+| 2 | 2 | `session_id` (u16) | elegido al azar por el cliente en HS1; cambia en cada reconexión |
+| 4 | 8 | `packet_no` (u64) | solo en DATA: nonce AEAD, anti-replay, orden del movimiento |
+
+Paquetes de handshake: bytes 0–3 iguales, luego el mensaje Noise (sin `packet_no`).
+DATA: `header(12) ‖ AEAD(payload) ‖ tag(16)`.
+
+### 4.2 Payload DATA (dentro del AEAD)
+
+| Offset | Tamaño | Campo | Presente si |
+|---|---|---|---|
+| 0 | 1 | `flags` | siempre |
+| +0 | 8 | `cum_dx: i32`, `cum_dy: i32` | `flags & 0x01` REL |
+| +0 | 4 | `abs_x: u16`, `abs_y: u16` (0..=65535 normalizado a la pantalla del host) | `flags & 0x02` ABS |
+| +0 | 8 | `cum_wheel_v: i32`, `cum_wheel_h: i32` (1/120 de muesca) | `flags & 0x04` WHEEL |
+| +0 | 4 | `ack: u32` (último `rseq` recibido en orden) | `flags & 0x08` ACK |
+| +0 | 5 + 4n | `first_rseq: u32`, `count: u8`, `n × evento(4)` | `flags & 0x10` RELIABLE |
+| +0 | 8 | `ping_t: u64` (µs, reloj del emisor) | `flags & 0x20` PING |
+| +0 | 8 | `pong_t: u64` (eco del ping) | `flags & 0x40` PONG |
+| — | — | reservado | `flags & 0x80` debe ser 0 |
+
+Las secciones aparecen en ese orden fijo. El host procesa **movimiento → rueda →
+confiables**.
+
+### 4.3 Evento confiable — 4 bytes
+
+| Byte | Campo |
+|---|---|
+| 0 | `kind`: `0x01` KEY_DOWN, `0x02` KEY_UP, `0x03` BTN_DOWN, `0x04` BTN_UP, `0x05` RELEASE_ALL, `0x06` ENTER, `0x07` LEAVE, `0x08` SET_MODE, `0x09` BYE |
+| 1 | `arg` (u8): botón (1=izq, 2=der, 3=medio, 4=atrás, 5=adelante, 6–8 extra) o modo (0=relativo, 1=absoluto) |
+| 2–3 | `code` (u16): `KeyCode` — bit 15 = 0 → usage HID página 0x07 (teclado); bit 15 = 1 → usage HID página 0x0C (consumer: multimedia) |
+
+### 4.4 Tamaños típicos (UDP payload)
+
+| Paquete | Bytes |
+|---|---|
+| Solo movimiento relativo | 12 + 1 + 8 + 16 = **37** |
+| Movimiento + 1 tecla | 12 + 1 + 8 + 5 + 4 + 16 = 46 |
+| ACK del host | 12 + 1 + 4 + 16 = 33 |
+| Heartbeat (PING) | 12 + 1 + 8 + 16 = 37 |
+
+### 4.5 Handshake
+
+```
+cliente                                      host
+  HS1 [v,0x01,sid] → e                        ─►
+                                              ◄─ HS2 [v,0x02,sid] ← e, ee, s, es  + payload HostInfo
+  HS3 [v,0x03,sid] → s, se, psk + payload ClientInfo ─►
+  DATA...                                     ─►
+```
+
+`HostInfo` (payload cifrado de HS2): `screen_w: u16, screen_h: u16, name_len: u8, name[≤32]`.
+`ClientInfo` (HS3): `name_len: u8, name[≤32]`. HS1 se reintenta con backoff si no hay respuesta.
+
+## 5. Mapeo de teclas
+
+Por la red viaja el **usage HID** (tecla física). Tabla única en
+`crates/core/src/keymap.rs`: `HID ↔ evdev ↔ scancode Windows (set 1, 0xE0xx =
+extendida) ↔ keycode virtual macOS`. Las búsquedas inversas son arrays
+`[u16; N]` construidos en `const` → O(1) sin heap. Excepciones conocidas:
+
+* Windows: Pause y NumLock comparten scancode 0x45 (NumLock con flag extended
+  en los hooks LL); se inyectan por virtual key.
+* macOS no tiene PrintScreen/ScrollLock/Pause: se mapean a F13/F14/F15 (solo ida).
+* macOS no tiene keycodes para multimedia: se inyectan como eventos `NSSystemDefined`.
+
+## 6. Limitaciones explícitas por plataforma
+
+* **Linux/Wayland, edge switching:** no existe API para leer la posición global
+  del cursor en Wayland sin el portal `InputCapture` (libei). Edge switching
+  saliente funciona en X11; en Wayland se usa el atajo. El regreso desde el host
+  sí funciona en todos lados (el cliente sigue un cursor virtual sobre la
+  pantalla del host).
+* **macOS, raw input:** los deltas de `CGEventTap` vienen acelerados. Para raw de
+  verdad se leen reportes HID con `IOHIDManager` (FFI manual a IOKit, sin crate
+  extra); el event tap queda para suprimir y para el teclado.
+* **Windows, cursor oculto:** `ShowCursor` solo afecta ventanas del propio hilo;
+  como el hook LL bloquea el movimiento, el cursor queda quieto y confinado con
+  `ClipCursor`. Ocultarlo globalmente requiere `SetSystemCursor` (se restaura en
+  el guard).
+* **Anti-cheat kernel-level** (Vanguard, EAC, BattlEye, FACEIT) puede detectar
+  entrada inyectada (`LLMHF_INJECTED`, dispositivos uinput virtuales) y bloquearla
+  o banear. No hay forma "legítima" de evitarlo y este proyecto no lo intenta.
+* **Este contenedor de desarrollo es Linux sin `/dev/uinput` ni dispositivos
+  reales:** Windows y macOS se verifican con `cargo check/clippy --target`, y el
+  extremo a extremo se mide con backends sintéticos.
