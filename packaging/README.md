@@ -1,5 +1,26 @@
 # Empaquetado
 
+## Releases automáticos
+
+`.github/workflows/release.yml` arma y publica un GitHub Release al empujar un
+tag `vX.Y.Z` que coincida con `version` en `Cargo.toml`:
+
+```sh
+git checkout main && git pull
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+Genera: tarball y `.deb` para Linux x86_64 y ARM64, un `.zip` para Windows
+x86_64 y un tarball universal (Intel + Apple Silicon) para macOS, con firma
+ad-hoc. Además publica `SHA256SUMS.txt`. Para una versión nueva: subí
+`version` en `Cargo.toml` (`[workspace.package]`), mergeá y empujá el tag.
+Desde *Actions → Release → Run workflow* se puede hacer una corrida de prueba:
+arma todo como artefactos, pero no publica.
+
+Los binarios del release no tienen firma de Developer ID (macOS) ni
+Authenticode (Windows). Las secciones de abajo explican cómo agregarlas.
+
 Todos los paquetes salen del binario `inputlink` compilado con el perfil
 `release` (`lto = "fat"`, `codegen-units = 1`, `opt-level = 3`).
 

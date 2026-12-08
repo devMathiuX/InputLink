@@ -33,11 +33,41 @@ Diseño completo, formatos de paquete byte a byte y trade-offs en
 
 ## Instalación
 
-### Binarios
+### Descarga (recomendado)
 
-Cada push genera artefactos en GitHub Actions para Linux (más un `.deb`),
-Windows y macOS. Para generar paquetes `.deb`, AppImage, `.msi` y `.app`
-firmada, ver [`packaging/README.md`](packaging/README.md).
+Bajá el archivo de tu sistema desde
+**[Releases](https://github.com/devMathiuX/InputLink/releases/latest)**:
+
+| Sistema | Archivo |
+|---|---|
+| Windows 10/11 (x64) | `inputlink-vX.Y.Z-windows-x86_64.zip` |
+| macOS 11+ (Intel y Apple Silicon) | `inputlink-vX.Y.Z-macos-universal.tar.gz` |
+| Debian/Ubuntu (x64 / ARM64) | `inputlink_X.Y.Z-1_amd64.deb` / `..._arm64.deb` |
+| Otras distros Linux (x64 / ARM64) | `inputlink-vX.Y.Z-linux-x86_64.tar.gz` / `...-linux-aarch64.tar.gz` |
+
+`SHA256SUMS.txt` tiene los hashes para verificar la descarga.
+
+```sh
+# Debian/Ubuntu
+sudo apt install ./inputlink_*_amd64.deb
+# Linux (tarball) y macOS
+tar xzf inputlink-*.tar.gz && cd inputlink-*/ && ./inputlink --help
+```
+
+En Windows, descomprimí el `.zip` y ejecutá `inputlink.exe` desde una consola
+(PowerShell o cmd). Después seguí con [Permisos](#permisos-por-sistema-operativo).
+
+> **Los binarios no están firmados con un certificado de desarrollador:**
+> * **Windows** muestra SmartScreen ("Windows protegió su PC"): *Más
+>   información → Ejecutar de todas formas*. Algunos antivirus pueden marcarlo
+>   (ver "Antivirus" en Solución de problemas).
+> * **macOS** (Gatekeeper) lo bloquea la primera vez porque fue descargado de
+>   internet. Sacale la cuarentena:
+>   `xattr -d com.apple.quarantine ./inputlink`
+>   o, en Ajustes del Sistema → Privacidad y seguridad, *Abrir igualmente*.
+>
+> Para distribuir binarios firmados y notarizados, ver
+> [`packaging/README.md`](packaging/README.md).
 
 ### Desde el código
 
