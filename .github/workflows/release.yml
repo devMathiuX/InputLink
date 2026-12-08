@@ -28,6 +28,12 @@ jobs:
             echo "::error::El tag v$tag no coincide con version = \"$ver\" en Cargo.toml"
             exit 1
           fi
+          # Bumping the version also changes Cargo.lock; fail fast with a
+          # clear message instead of four builds failing on --locked.
+          if ! grep -A1 '^name = "inputlink"$' Cargo.lock | grep -q "^version = \"$ver\"$"; then
+            echo "::error::Cargo.lock sigue con la versión vieja. Corré 'cargo update --workspace' y commiteá Cargo.lock."
+            exit 1
+          fi
 
   linux:
     needs: [check-version]
