@@ -93,7 +93,7 @@ pub fn from_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
         _ => None,
     };
     let mut out = [0u8; N];
-    for (o, pair) in out.iter_mut().zip(s.chunks_exact(2)) {
+    for (o, pair) in out.iter_mut().zip(s.as_chunks::<2>().0) {
         *o = (nib(pair[0])? << 4) | nib(pair[1])?;
     }
     Some(out)

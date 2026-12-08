@@ -409,11 +409,12 @@ impl<'a> ReliableRun<'a> {
     pub fn iter(&self) -> impl Iterator<Item = (u32, ReliableEvent)> + 'a {
         let first = self.first;
         self.raw
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .enumerate()
             .filter_map(move |(i, c)| {
-                let b = [c[0], c[1], c[2], c[3]];
-                ReliableEvent::from_wire(b)
+                ReliableEvent::from_wire(*c)
                     .ok()
                     .map(|e| (first.wrapping_add(i as u32), e))
             })
@@ -467,8 +468,8 @@ impl<'a> PayloadIn<'a> {
                 return Err(CodecError::TooManyEvents);
             }
             let raw = r.slice(count * 4)?;
-            for c in raw.chunks_exact(4) {
-                ReliableEvent::from_wire([c[0], c[1], c[2], c[3]])?;
+            for c in raw.as_chunks::<4>().0 {
+                ReliableEvent::from_wire(*c)?;
             }
             p.reliable = Some(ReliableRun { first, raw });
         }
