@@ -1,0 +1,21 @@
+[package]
+name = "inputlink-net"
+description = "InputLink transport: UDP, reliable channel, heartbeat, Noise"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+inputlink-core.workspace = true
+crossbeam-channel.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "packet"
+harness = false
+
+[lints]
+workspace = true
