@@ -138,15 +138,9 @@ fn hide_cursor() {
         // SAFETY: 32×32 monochrome masks (128 bytes each) on the stack.
         // SetSystemCursor takes ownership of the created cursor.
         unsafe {
-            if let Ok(c) = CreateCursor(
-                None,
-                0,
-                0,
-                32,
-                32,
-                and.as_ptr().cast(),
-                xor.as_ptr().cast(),
-            ) {
+            if let Ok(c) =
+                CreateCursor(None, 0, 0, 32, 32, and.as_ptr().cast(), xor.as_ptr().cast())
+            {
                 let _ = SetSystemCursor(c, id);
             }
         }
@@ -157,7 +151,12 @@ fn hide_cursor() {
 pub(crate) fn restore_cursor() {
     // SAFETY: documented way to restore system cursors; no pointers.
     let _ = unsafe {
-        SystemParametersInfoW(SPI_SETCURSORS, 0, None, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))
+        SystemParametersInfoW(
+            SPI_SETCURSORS,
+            0,
+            None,
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
     };
 }
 

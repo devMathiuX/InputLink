@@ -25,8 +25,8 @@ pub use inject::WinInjector;
 use crate::priority::Boost;
 use windows::Win32::Media::timeBeginPeriod;
 use windows::Win32::System::Threading::{
-    AvSetMmThreadCharacteristicsW, GetCurrentThread, SetThreadPriority,
-    THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL,
+    AvSetMmThreadCharacteristicsW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    THREAD_PRIORITY_TIME_CRITICAL,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
