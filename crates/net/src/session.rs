@@ -64,7 +64,11 @@ impl RxInfo {
     }
 }
 
-/// The reliable queue is full: the peer has not ACKed 64 events.
+/// Reliable events kept until ACKed (only the oldest [`MAX_RELIABLE`] go
+/// in each packet; the run stays contiguous).
+pub const QUEUE_CAP: usize = 256;
+
+/// The reliable queue is full: the peer has not ACKed [`QUEUE_CAP`] events.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueueFull;
 
@@ -94,9 +98,13 @@ pub struct ClientSession {
     sent_wheel: (i32, i32),
     abs: (u16, u16),
     abs_dirty: bool,
+    abs_used: bool,
     last_motion_tx: u64,
+    /// One redundant "tail" packet after a motion burst repairs a lost last
+    /// motion packet within ~RTO instead of at the next heartbeat.
+    tail_due: Option<u64>,
 
-    queue: [ReliableEvent; MAX_RELIABLE],
+    queue: [ReliableEvent; QUEUE_CAP],
     qlen: usize,
     first_seq: u32,
     rel_dirty: bool,
@@ -122,8 +130,10 @@ impl ClientSession {
             sent_wheel: (0, 0),
             abs: (0, 0),
             abs_dirty: false,
+            abs_used: false,
             last_motion_tx: 0,
-            queue: [ReliableEvent::ReleaseAll; MAX_RELIABLE],
+            tail_due: None,
+            queue: [ReliableEvent::ReleaseAll; QUEUE_CAP],
             qlen: 0,
             first_seq: 1,
             rel_dirty: false,
@@ -176,6 +186,7 @@ impl ClientSession {
     pub fn on_abs(&mut self, x: u16, y: u16) {
         self.abs = (x, y);
         self.abs_dirty = true;
+        self.abs_used = true;
     }
 
     /// Queue a reliable event; it goes out on the next `poll`.
@@ -252,6 +263,9 @@ impl ClientSession {
         if self.motion_pending() {
             d = d.min(self.last_motion_tx + self.t.coalesce_us);
         }
+        if let Some(t) = self.tail_due {
+            d = d.min(t);
+        }
         if self.rel_dirty || self.pending_pong.is_some() {
             d = 0;
         }
@@ -269,8 +283,10 @@ impl ClientSession {
             && !self.rel_dirty
             && now.saturating_sub(self.last_rel_tx) >= self.rto_us();
         let ping_due = now.saturating_sub(self.last_ping) >= self.t.heartbeat_us;
+        let tail_due = !motion_pending && self.tail_due.is_some_and(|t| now >= t);
 
         if !(motion_due
+            || tail_due
             || self.rel_dirty
             || retransmit_due
             || ping_due
@@ -279,21 +295,26 @@ impl ClientSession {
             return None;
         }
 
+        // Every packet carries the current cumulative totals (8 B each), so any
+        // packet repairs a lost motion packet; the host ignores zero deltas.
         let mut p = PayloadOut::default();
+        if self.cum_rel != (0, 0) || self.sent_rel != (0, 0) {
+            p.rel = Some(self.cum_rel);
+        }
+        if self.cum_wheel != (0, 0) || self.sent_wheel != (0, 0) {
+            p.wheel = Some(self.cum_wheel);
+        }
+        if self.abs_used {
+            p.abs = Some(self.abs);
+        }
         if motion_pending {
-            if self.cum_rel != self.sent_rel {
-                p.rel = Some(self.cum_rel);
-                self.sent_rel = self.cum_rel;
-            }
-            if self.cum_wheel != self.sent_wheel {
-                p.wheel = Some(self.cum_wheel);
-                self.sent_wheel = self.cum_wheel;
-            }
-            if self.abs_dirty {
-                p.abs = Some(self.abs);
-                self.abs_dirty = false;
-            }
+            self.sent_rel = self.cum_rel;
+            self.sent_wheel = self.cum_wheel;
+            self.abs_dirty = false;
             self.last_motion_tx = now;
+            self.tail_due = Some(now + self.rto_us());
+        } else if tail_due {
+            self.tail_due = None;
         }
         if self.qlen > 0 {
             if retransmit_due && !motion_due && !ping_due && self.pending_pong.is_none() {
@@ -315,7 +336,7 @@ impl ClientSession {
             session: self.session,
             packet_no: self.packet_no,
         };
-        if let Some(q) = self.queue.get(..self.qlen) {
+        if let Some(q) = self.queue.get(..self.qlen.min(MAX_RELIABLE)) {
             if !q.is_empty() {
                 p.reliable = Some((self.first_seq, q));
             }
@@ -358,6 +379,7 @@ pub struct HostSession {
     last_wheel_pkt: u64,
     cum_wheel: (i32, i32),
     last_abs_pkt: u64,
+    last_abs: Option<(u16, u16)>,
     expected: u32,
     ack_dirty: bool,
     pending_pong: Option<u64>,
@@ -377,6 +399,7 @@ impl HostSession {
             last_wheel_pkt: 0,
             cum_wheel: (0, 0),
             last_abs_pkt: 0,
+            last_abs: None,
             expected: 1,
             ack_dirty: false,
             pending_pong: None,
@@ -428,7 +451,10 @@ impl HostSession {
         if let Some((x, y)) = p.abs {
             if packet_no > self.last_abs_pkt {
                 self.last_abs_pkt = packet_no;
-                sink.abs(x, y);
+                if self.last_abs != Some((x, y)) {
+                    self.last_abs = Some((x, y));
+                    sink.abs(x, y);
+                }
             } else {
                 self.stats.stale_motion += 1;
             }
@@ -606,6 +632,25 @@ mod tests {
     }
 
     #[test]
+    fn lost_last_motion_repaired_by_tail_packet() {
+        let now = 1_000_000;
+        let mut c = ClientSession::new(1, Timing::default(), now);
+        let mut h = HostSession::new(1, 350_000, now);
+        let mut sink = Rec::default();
+        let _ = c.poll(now);
+        c.on_motion(7, 7);
+        let _lost = c.poll(now + 1);
+        assert!(c.poll(now + 2).is_none());
+        let due = c.next_deadline();
+        assert!(due <= now + 1 + c.rto_us());
+        let pkt = c.poll(due).map(|(h, p)| wire(h, p)).unwrap();
+        deliver(&mut h, &pkt, due, &mut sink);
+        assert_eq!(sink.motion, (7, 7));
+        // Only one tail per burst.
+        assert!(c.poll(due + 1).is_none());
+    }
+
+    #[test]
     fn reordered_old_motion_is_ignored() {
         let now = 1_000_000;
         let mut c = ClientSession::new(1, Timing::default(), now);
@@ -692,9 +737,11 @@ mod tests {
     #[test]
     fn queue_full_reports_error() {
         let mut c = ClientSession::new(1, Timing::default(), 0);
-        for i in 0..MAX_RELIABLE {
+        for i in 0..QUEUE_CAP {
             c.push_reliable(key(i as u8)).unwrap();
         }
+        let (_, p) = c.poll(1).unwrap();
+        assert_eq!(p.reliable.unwrap().1.len(), MAX_RELIABLE, "per-packet cap");
         assert_eq!(c.push_reliable(key(1)), Err(QueueFull));
     }
 

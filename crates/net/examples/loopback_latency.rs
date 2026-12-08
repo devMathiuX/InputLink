@@ -2,10 +2,8 @@
 //!
 //! End-to-end loopback latency of the transport (no OS input APIs).
 
-use std::sync::Arc;
-
 use inputlink_net::bench::{E2eParams, run_e2e};
-use inputlink_net::{ClientOptions, NullCipher};
+use inputlink_net::{ClientOptions, NullAcceptor, NullConnector};
 
 fn main() -> std::io::Result<()> {
     for (label, rate, coalesce, busy) in [
@@ -26,7 +24,7 @@ fn main() -> std::io::Result<()> {
             client,
             host_busy_poll: busy,
         };
-        let r = run_e2e(p, Arc::new(NullCipher), Arc::new(NullCipher), None)?;
+        let r = run_e2e(p, NullConnector, NullAcceptor, None)?;
         println!("== {label}");
         println!("  mouse: {}", r.motion);
         println!("  teclas: {}", r.keys);

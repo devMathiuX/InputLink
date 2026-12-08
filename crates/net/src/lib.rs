@@ -14,10 +14,15 @@
 
 pub mod bench;
 pub mod crypto;
+pub mod handshake;
 pub mod link;
 pub mod replay;
 pub mod session;
 
 pub use crypto::{NullCipher, PacketCipher};
-pub use link::{ClientLink, ClientOptions, EndReason, HostHandler, HostOptions, TxCmd, run_host};
+pub use handshake::{Acceptor, Connector, NullAcceptor, NullConnector};
+pub use link::{
+    ClientLink, ClientOptions, EndReason, HostHandler, HostOptions, HostStatus, LinkStatus, TxCmd,
+    run_host,
+};
 pub use session::{HostSink, Timing};

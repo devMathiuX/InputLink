@@ -14,7 +14,7 @@ use std::time::Duration;
 use inputlink_core::clock::now_ns;
 use inputlink_core::{KeyCode, ReliableEvent};
 
-use crate::crypto::PacketCipher;
+use crate::handshake::{Acceptor, Connector};
 use crate::link::{
     ClientLink, ClientOptions, EndReason, HostHandler, HostOptions, HostStatus, ThreadInit, TxCmd,
     run_host,
@@ -163,15 +163,15 @@ impl HostSink for BenchSink {
 }
 
 impl HostHandler for BenchSink {
-    fn on_session_start(&mut self, _p: std::net::SocketAddr, _s: u16) {}
+    fn on_session_start(&mut self, _p: std::net::SocketAddr, _s: u16, _c: &str) {}
     fn on_session_end(&mut self, _r: EndReason) {}
 }
 
-/// Run the loopback benchmark. `host_cipher`/`client_cipher` must match.
-pub fn run_e2e(
+/// Run the loopback benchmark with the given handshake pair.
+pub fn run_e2e<C: Connector, A: Acceptor + 'static>(
     p: E2eParams,
-    client_cipher: Arc<dyn PacketCipher>,
-    host_cipher: Arc<dyn PacketCipher>,
+    connector: C,
+    mut acceptor: A,
     init: Option<ThreadInit>,
 ) -> io::Result<E2eReport> {
     let host_sock = UdpSocket::bind("127.0.0.1:0")?;
@@ -206,18 +206,29 @@ pub fn run_e2e(
                     f("host");
                 }
                 let status = HostStatus::default();
-                let r = run_host(&host_sock, &*host_cipher, opts, &mut sink, &stop, &status);
+                let r = run_host(&host_sock, &mut acceptor, opts, &mut sink, &stop, &status);
                 (r, sink)
             })?
     };
 
     let client_sock = UdpSocket::bind("127.0.0.1:0")?;
-    client_sock.connect(host_addr)?;
-    let link = ClientLink::start(client_sock, client_cipher, 0x1234, p.client, init)?;
+    let link = ClientLink::start(client_sock, vec![host_addr], connector, p.client, init)?;
     let tx = link.sender();
 
-    // Let the first ping/pong settle.
-    std::thread::sleep(Duration::from_millis(50));
+    // Wait for the session and let the first ping/pong settle.
+    for _ in 0..300 {
+        if link.status().alive.load(Ordering::Acquire) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !link.status().alive.load(Ordering::Acquire) {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "no se pudo conectar al host de bench",
+        ));
+    }
+    std::thread::sleep(Duration::from_millis(20));
 
     let period_ns = 1_000_000_000u64 / u64::from(p.rate_hz.max(1));
     let mut next = now_ns();

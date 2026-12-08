@@ -7,19 +7,20 @@
 
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
 use inputlink_core::ReliableEvent;
-use inputlink_core::clock::now_us;
+use inputlink_core::clock::{now_ns, now_us};
 use inputlink_core::codec::{
-    CodecError, HEADER_LEN, Header, MAX_PACKET, MAX_PAYLOAD, PayloadIn, PayloadOut, RECV_BUF, kind,
+    CodecError, Header, MAX_PACKET, MAX_PAYLOAD, PayloadIn, PayloadOut, RECV_BUF, kind,
 };
 
 use crate::crypto::{CryptoError, PacketCipher};
+use crate::handshake::{Acceptor, Connector, HandshakeIo, HsOutcome};
 use crate::replay::ReplayWindow;
 use crate::session::{ClientSession, HostSession, HostSink, RxInfo, Timing};
 
@@ -123,27 +124,58 @@ pub enum TxCmd {
     Reliable(ReliableEvent),
     /// From the RX thread.
     Rx(RxInfo),
+    /// Switch to host index `n` (ends the current session with BYE).
+    SelectHost(u8),
+    /// Change coalescing at runtime.
+    SetCoalesce(u32),
     /// Send BYE and stop.
     Shutdown,
 }
 
-/// Shared, lock-free link status (read by UI / bench / reconnect logic).
+/// Connection state (see [`LinkStatus::state`]).
+pub mod state {
+    /// Not connected, waiting before retry.
+    pub const BACKOFF: u8 = 0;
+    /// Handshake in progress.
+    pub const CONNECTING: u8 = 1;
+    /// Session established.
+    pub const CONNECTED: u8 = 2;
+    /// Link stopped.
+    pub const STOPPED: u8 = 3;
+}
+
+/// Shared, lock-free link status (read by UI / bench / pipeline).
 #[derive(Debug, Default)]
 pub struct LinkStatus {
-    /// Got at least one authenticated packet from the peer.
+    /// One of [`state`].
+    pub state: AtomicU8,
+    /// Incremented on every new session (pipeline re-sends ENTER on change).
+    pub generation: AtomicU64,
+    /// Index of the current host.
+    pub host_index: AtomicU8,
+    /// Host screen `(w << 16) | h`, 0 = unknown.
+    pub host_screen: AtomicU32,
+    /// Got at least one authenticated packet from the peer in this session.
     pub alive: AtomicBool,
-    /// Link ended (timeout, error or shutdown).
-    pub dead: AtomicBool,
     /// Smoothed RTT (µs).
     pub srtt_us: AtomicU64,
-    /// Packets sent.
+    /// Packets sent (all sessions).
     pub packets_sent: AtomicU64,
-    /// Timer retransmissions.
+    /// Timer retransmissions (all sessions).
     pub retransmits: AtomicU64,
     /// Packets rejected (auth, replay, malformed).
     pub rejected: AtomicU64,
     /// Reliable events dropped because the queue was full.
     pub queue_overflow: AtomicU64,
+    /// Input dropped while not connected.
+    pub dropped_offline: AtomicU64,
+}
+
+impl LinkStatus {
+    /// Connected right now?
+    pub fn is_connected(&self) -> bool {
+        self.state.load(Ordering::Acquire) == state::CONNECTED
+    }
 }
 
 /// Client link options.
@@ -155,6 +187,12 @@ pub struct ClientOptions {
     pub busy_poll: bool,
     /// Capacity of the capture → TX channel.
     pub channel_capacity: usize,
+    /// Handshake timeout per attempt.
+    pub handshake_timeout: Duration,
+    /// Reconnect backoff bounds.
+    pub backoff_min: Duration,
+    /// Reconnect backoff bounds.
+    pub backoff_max: Duration,
 }
 
 impl Default for ClientOptions {
@@ -163,11 +201,21 @@ impl Default for ClientOptions {
             timing: Timing::default(),
             busy_poll: false,
             channel_capacity: 4096,
+            handshake_timeout: Duration::from_millis(1000),
+            backoff_min: Duration::from_millis(50),
+            backoff_max: Duration::from_secs(2),
         }
     }
 }
 
-/// A running client link (TX + RX threads).
+/// Cipher shared TX → RX, swapped on each new session.
+#[derive(Default)]
+struct CipherSlot {
+    generation: AtomicU64,
+    cipher: Mutex<Option<Arc<dyn PacketCipher>>>,
+}
+
+/// A running client link: TX + RX threads with automatic reconnection.
 pub struct ClientLink {
     tx: Sender<TxCmd>,
     status: Arc<LinkStatus>,
@@ -175,26 +223,45 @@ pub struct ClientLink {
     threads: Vec<JoinHandle<()>>,
 }
 
+/// Pseudo-random session id (not security relevant: Noise provides freshness).
+fn new_session_id(prev: u16) -> u16 {
+    let x = now_ns() ^ (u64::from(std::process::id()) << 17) ^ 0x9E37_79B9_7F4A_7C15;
+    let x = x ^ (x >> 29);
+    let x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let id = (x >> 48) as u16;
+    if id == prev || id == 0 {
+        id.wrapping_add(1) | 1
+    } else {
+        id
+    }
+}
+
 impl ClientLink {
-    /// Start the TX/RX threads on a socket already `connect`ed to the host.
-    pub fn start(
+    /// Start the link. `socket` must be bound (not connected); `targets` are
+    /// the known hosts (index 0 is used first).
+    pub fn start<C: Connector>(
         socket: UdpSocket,
-        cipher: Arc<dyn PacketCipher>,
-        session: u16,
+        targets: Vec<SocketAddr>,
+        connector: C,
         opts: ClientOptions,
         init: Option<ThreadInit>,
     ) -> io::Result<Self> {
+        if targets.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "sin hosts"));
+        }
         let (tx, rx) = crossbeam_channel::bounded(opts.channel_capacity.max(64));
+        let (hs_tx, hs_rx) = crossbeam_channel::bounded::<Vec<u8>>(16);
         let status = Arc::new(LinkStatus::default());
         let stop = Arc::new(AtomicBool::new(false));
+        let slot = Arc::new(CipherSlot::default());
         let rx_sock = socket.try_clone()?;
         rx_sock.set_read_timeout(Some(Duration::from_millis(50)))?;
 
         let mut threads = Vec::with_capacity(2);
         {
-            let cipher = Arc::clone(&cipher);
             let status = Arc::clone(&status);
             let stop = Arc::clone(&stop);
+            let slot = Arc::clone(&slot);
             let init = init.clone();
             threads.push(
                 std::thread::Builder::new()
@@ -203,8 +270,21 @@ impl ClientLink {
                         if let Some(f) = init {
                             f("tx");
                         }
-                        tx_loop(&socket, &*cipher, session, opts, &rx, &status);
-                        status.dead.store(true, Ordering::Release);
+                        let mut t = TxThread {
+                            sock: &socket,
+                            targets: &targets,
+                            connector,
+                            opts,
+                            rx: &rx,
+                            hs_rx: &hs_rx,
+                            status: &status,
+                            stop: &stop,
+                            slot: &slot,
+                            current: 0,
+                            session_id: 0,
+                        };
+                        t.run();
+                        status.state.store(state::STOPPED, Ordering::Release);
                         stop.store(true, Ordering::Release);
                     })?,
             );
@@ -220,7 +300,7 @@ impl ClientLink {
                         if let Some(f) = init {
                             f("rx");
                         }
-                        rx_loop(&rx_sock, &*cipher, &tx, &status, &stop);
+                        rx_loop(&rx_sock, &slot, &tx, &hs_tx, &status, &stop);
                     })?,
             );
         }
@@ -232,7 +312,7 @@ impl ClientLink {
         })
     }
 
-    /// Sender for the capture thread.
+    /// Sender for the capture thread (stable across reconnections).
     pub fn sender(&self) -> Sender<TxCmd> {
         self.tx.clone()
     }
@@ -242,11 +322,6 @@ impl ClientLink {
         &self.status
     }
 
-    /// `true` once the link died.
-    pub fn is_dead(&self) -> bool {
-        self.status.dead.load(Ordering::Acquire)
-    }
-
     /// Send BYE (best effort) and join the threads.
     pub fn shutdown(mut self) {
         self.stop_threads();
@@ -254,10 +329,11 @@ impl ClientLink {
 
     fn stop_threads(&mut self) {
         let _ = self.tx.try_send(TxCmd::Shutdown);
-        self.stop.store(true, Ordering::Release);
         for t in self.threads.drain(..) {
+            // TX exits on Shutdown and then raises `stop` for RX.
             let _ = t.join();
         }
+        self.stop.store(true, Ordering::Release);
     }
 }
 
@@ -267,23 +343,236 @@ impl Drop for ClientLink {
     }
 }
 
-fn apply(session: &mut ClientSession, cmd: TxCmd, now: u64, status: &LinkStatus) -> bool {
-    match cmd {
-        TxCmd::Motion(dx, dy) => session.on_motion(dx, dy),
-        TxCmd::Wheel(v, h) => session.on_wheel(v, h),
-        TxCmd::Abs(x, y) => session.on_abs(x, y),
-        TxCmd::Reliable(ev) => {
-            if session.push_reliable(ev).is_err() {
-                status.queue_overflow.fetch_add(1, Ordering::Relaxed);
+enum SessionEnd {
+    Timeout,
+    SwitchHost(u8),
+    Shutdown,
+}
+
+struct TxThread<'a, C: Connector> {
+    sock: &'a UdpSocket,
+    targets: &'a [SocketAddr],
+    connector: C,
+    opts: ClientOptions,
+    rx: &'a Receiver<TxCmd>,
+    hs_rx: &'a Receiver<Vec<u8>>,
+    status: &'a LinkStatus,
+    stop: &'a AtomicBool,
+    slot: &'a CipherSlot,
+    current: usize,
+    session_id: u16,
+}
+
+impl<C: Connector> TxThread<'_, C> {
+    fn run(&mut self) {
+        let mut backoff = self.opts.backoff_min;
+        loop {
+            if self.stop.load(Ordering::Acquire) {
+                return;
+            }
+            let Some(&target) = self.targets.get(self.current) else {
+                self.current = 0;
+                continue;
+            };
+            self.status
+                .host_index
+                .store(self.current as u8, Ordering::Release);
+            self.status
+                .state
+                .store(state::CONNECTING, Ordering::Release);
+            self.status.alive.store(false, Ordering::Release);
+            let connected = self
+                .sock
+                .connect(target)
+                .map_err(NetError::from)
+                .and_then(|()| {
+                    while self.hs_rx.try_recv().is_ok() {}
+                    self.session_id = new_session_id(self.session_id);
+                    let io = HandshakeIo {
+                        sock: self.sock,
+                        rx: self.hs_rx,
+                    };
+                    self.connector
+                        .connect(&io, self.session_id, self.opts.handshake_timeout)
+                });
+            let conn = match connected {
+                Ok(c) => c,
+                Err(_) => {
+                    self.status.state.store(state::BACKOFF, Ordering::Release);
+                    match self.wait_offline(backoff) {
+                        Some(SessionEnd::Shutdown) => return,
+                        Some(SessionEnd::SwitchHost(n)) => {
+                            self.current = usize::from(n);
+                            backoff = self.opts.backoff_min;
+                        }
+                        _ => backoff = (backoff * 2).min(self.opts.backoff_max),
+                    }
+                    continue;
+                }
+            };
+            backoff = self.opts.backoff_min;
+            if let Ok(mut g) = self.slot.cipher.lock() {
+                *g = Some(Arc::clone(&conn.cipher));
+            }
+            self.slot.generation.fetch_add(1, Ordering::AcqRel);
+            if let Some(h) = conn.host {
+                self.status.host_screen.store(
+                    (u32::from(h.screen_w) << 16) | u32::from(h.screen_h),
+                    Ordering::Release,
+                );
+            }
+            // Drop input queued while offline: it is stale by now.
+            self.drain_stale();
+            self.status.state.store(state::CONNECTED, Ordering::Release);
+            self.status.generation.fetch_add(1, Ordering::AcqRel);
+
+            match self.session(&*conn.cipher) {
+                SessionEnd::Shutdown => return,
+                SessionEnd::SwitchHost(n) => self.current = usize::from(n),
+                SessionEnd::Timeout => {
+                    self.status.state.store(state::BACKOFF, Ordering::Release);
+                    if let Some(SessionEnd::Shutdown) = self.wait_offline(backoff) {
+                        return;
+                    }
+                }
             }
         }
-        TxCmd::Rx(info) => {
-            session.on_rx(info, now);
-            status.alive.store(true, Ordering::Release);
-        }
-        TxCmd::Shutdown => return false,
     }
-    true
+
+    fn drain_stale(&mut self) {
+        while let Ok(cmd) = self.rx.try_recv() {
+            match cmd {
+                TxCmd::SetCoalesce(us) => self.opts.timing.coalesce_us = u64::from(us),
+                TxCmd::Shutdown => {
+                    self.stop.store(true, Ordering::Release);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Sleep `d` while consuming commands. Returns a control command, if any.
+    fn wait_offline(&mut self, d: Duration) -> Option<SessionEnd> {
+        let deadline = Instant::now() + d;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || self.stop.load(Ordering::Acquire) {
+                return self
+                    .stop
+                    .load(Ordering::Acquire)
+                    .then_some(SessionEnd::Shutdown);
+            }
+            match self.rx.recv_timeout(left) {
+                Ok(TxCmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+                    return Some(SessionEnd::Shutdown);
+                }
+                Ok(TxCmd::SelectHost(n)) => return Some(SessionEnd::SwitchHost(n)),
+                Ok(TxCmd::SetCoalesce(us)) => self.opts.timing.coalesce_us = u64::from(us),
+                Ok(_) => {
+                    self.status.dropped_offline.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
+    fn session(&mut self, cipher: &dyn PacketCipher) -> SessionEnd {
+        let mut session = ClientSession::new(self.session_id, self.opts.timing, now_us());
+        let mut scratch = [0u8; MAX_PAYLOAD];
+        let mut out = [0u8; MAX_PACKET];
+        let base_packets = self.status.packets_sent.load(Ordering::Relaxed);
+        let base_retx = self.status.retransmits.load(Ordering::Relaxed);
+
+        loop {
+            let deadline = session.next_deadline();
+            let now = now_us();
+            let first = if self.opts.busy_poll {
+                loop {
+                    match self.rx.try_recv() {
+                        Ok(c) => break Some(c),
+                        Err(TryRecvError::Empty) => {
+                            if now_us() >= deadline {
+                                break None;
+                            }
+                            std::hint::spin_loop();
+                        }
+                        Err(TryRecvError::Disconnected) => break Some(TxCmd::Shutdown),
+                    }
+                }
+            } else if deadline <= now {
+                self.rx.try_recv().ok()
+            } else {
+                match self.rx.recv_timeout(Duration::from_micros(deadline - now)) {
+                    Ok(c) => Some(c),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => Some(TxCmd::Shutdown),
+                }
+            };
+
+            let now = now_us();
+            let mut end = None;
+            if let Some(cmd) = first {
+                end = self.apply(&mut session, cmd, now);
+                // Drain whatever queued up meanwhile: natural batching under load.
+                let mut budget = 256;
+                while end.is_none() && budget > 0 {
+                    match self.rx.try_recv() {
+                        Ok(c) => end = self.apply(&mut session, c, now),
+                        Err(_) => break,
+                    }
+                    budget -= 1;
+                }
+            }
+            if end.is_some() {
+                let _ = session.push_reliable(ReliableEvent::Bye);
+            }
+            flush(self.sock, cipher, &mut session, now, &mut scratch, &mut out);
+
+            let st = session.stats();
+            self.status.srtt_us.store(st.srtt_us, Ordering::Relaxed);
+            self.status
+                .packets_sent
+                .store(base_packets + st.packets, Ordering::Relaxed);
+            self.status
+                .retransmits
+                .store(base_retx + st.retransmits, Ordering::Relaxed);
+            if let Some(e) = end {
+                return e;
+            }
+            if session.is_timed_out(now) {
+                return SessionEnd::Timeout;
+            }
+        }
+    }
+
+    #[inline]
+    fn apply(&mut self, session: &mut ClientSession, cmd: TxCmd, now: u64) -> Option<SessionEnd> {
+        match cmd {
+            TxCmd::Motion(dx, dy) => session.on_motion(dx, dy),
+            TxCmd::Wheel(v, h) => session.on_wheel(v, h),
+            TxCmd::Abs(x, y) => session.on_abs(x, y),
+            TxCmd::Reliable(ev) => {
+                if session.push_reliable(ev).is_err() {
+                    self.status.queue_overflow.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            TxCmd::Rx(info) => {
+                session.on_rx(info, now);
+                self.status.alive.store(true, Ordering::Release);
+            }
+            TxCmd::SetCoalesce(us) => {
+                self.opts.timing.coalesce_us = u64::from(us);
+                session.set_coalesce_us(u64::from(us));
+            }
+            TxCmd::SelectHost(n) => {
+                if usize::from(n) < self.targets.len() && usize::from(n) != self.current {
+                    return Some(SessionEnd::SwitchHost(n));
+                }
+            }
+            TxCmd::Shutdown => return Some(SessionEnd::Shutdown),
+        }
+        None
+    }
 }
 
 fn flush(
@@ -305,103 +594,62 @@ fn flush(
     }
 }
 
-fn tx_loop(
-    socket: &UdpSocket,
-    cipher: &dyn PacketCipher,
-    session_id: u16,
-    opts: ClientOptions,
-    rx: &Receiver<TxCmd>,
-    status: &LinkStatus,
-) {
-    let mut session = ClientSession::new(session_id, opts.timing, now_us());
-    let mut scratch = [0u8; MAX_PAYLOAD];
-    let mut out = [0u8; MAX_PACKET];
-    let mut running = true;
-
-    while running {
-        let deadline = session.next_deadline();
-        let now = now_us();
-        let first = if opts.busy_poll {
-            loop {
-                match rx.try_recv() {
-                    Ok(c) => break Some(c),
-                    Err(TryRecvError::Empty) => {
-                        if now_us() >= deadline {
-                            break None;
-                        }
-                        std::hint::spin_loop();
-                    }
-                    Err(TryRecvError::Disconnected) => break Some(TxCmd::Shutdown),
-                }
-            }
-        } else if deadline <= now {
-            rx.try_recv().ok()
-        } else {
-            match rx.recv_timeout(Duration::from_micros(deadline - now)) {
-                Ok(c) => Some(c),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => Some(TxCmd::Shutdown),
-            }
-        };
-
-        let now = now_us();
-        if let Some(cmd) = first {
-            running = apply(&mut session, cmd, now, status);
-            // Drain whatever queued up meanwhile: natural batching under load.
-            let mut budget = 256;
-            while running && budget > 0 {
-                match rx.try_recv() {
-                    Ok(c) => running = apply(&mut session, c, now, status),
-                    Err(_) => break,
-                }
-                budget -= 1;
-            }
-        }
-        if !running {
-            let _ = session.push_reliable(ReliableEvent::Bye);
-        }
-        flush(socket, cipher, &mut session, now, &mut scratch, &mut out);
-
-        let st = session.stats();
-        status.srtt_us.store(st.srtt_us, Ordering::Relaxed);
-        status.packets_sent.store(st.packets, Ordering::Relaxed);
-        status.retransmits.store(st.retransmits, Ordering::Relaxed);
-        if session.is_timed_out(now) {
-            break;
-        }
-    }
+#[inline]
+fn transient(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::Interrupted
+            // ICMP port unreachable while the host is down.
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::NotConnected
+    )
 }
 
 fn rx_loop(
     socket: &UdpSocket,
-    cipher: &dyn PacketCipher,
+    slot: &CipherSlot,
     tx: &Sender<TxCmd>,
+    hs_tx: &Sender<Vec<u8>>,
     status: &LinkStatus,
     stop: &AtomicBool,
 ) {
     let mut buf = [0u8; RECV_BUF];
     let mut scratch = [0u8; MAX_PAYLOAD];
     let mut replay = ReplayWindow::new();
+    let mut cipher: Option<Arc<dyn PacketCipher>> = None;
+    let mut seen_gen = 0u64;
     while !stop.load(Ordering::Acquire) {
         let n = match socket.recv(&mut buf) {
             Ok(n) => n,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::Interrupted
-                        // ICMP port unreachable while the host is down.
-                        | io::ErrorKind::ConnectionRefused
-                        | io::ErrorKind::ConnectionReset
-                ) =>
-            {
+            Err(e) if transient(&e) => {
+                // Unconnected socket before the first connect(): back off.
+                if e.kind() == io::ErrorKind::NotConnected {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 continue;
             }
             Err(_) => break,
         };
         let Some(pkt) = buf.get(..n) else { continue };
-        match open_packet(cipher, &mut replay, pkt, &mut scratch) {
+        let Ok((hdr, _)) = Header::decode(pkt) else {
+            status.rejected.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        if hdr.kind != kind::DATA {
+            let _ = hs_tx.try_send(pkt.to_vec());
+            continue;
+        }
+        let g = slot.generation.load(Ordering::Acquire);
+        if g != seen_gen {
+            seen_gen = g;
+            cipher = slot.cipher.lock().ok().and_then(|c| c.clone());
+            replay = ReplayWindow::new();
+        }
+        let Some(c) = cipher.as_deref() else { continue };
+        match open_packet(c, &mut replay, pkt, &mut scratch) {
             Ok((_, p)) => {
                 let info = RxInfo::from_payload(&p);
                 match tx.try_send(TxCmd::Rx(info)) {
@@ -434,7 +682,7 @@ pub enum EndReason {
 /// `on_session_end` **must** release every pressed key/button.
 pub trait HostHandler: HostSink {
     /// A client session started.
-    fn on_session_start(&mut self, peer: SocketAddr, session: u16);
+    fn on_session_start(&mut self, peer: SocketAddr, session: u16, client: &str);
     /// The session ended; release everything.
     fn on_session_end(&mut self, reason: EndReason);
 }
@@ -502,15 +750,28 @@ struct Active {
     peer: SocketAddr,
     session: HostSession,
     replay: ReplayWindow,
+    cipher: Arc<dyn PacketCipher>,
 }
 
-/// Run the host loop until `stop` is set. Blocking; call from a dedicated thread.
-///
-/// Without a handshake layer, a new session id from any address replaces an
-/// idle/ended session. The Noise layer (Fase 7) restricts this to paired peers.
-pub fn run_host<H: HostHandler>(
+struct HostLoop<'a, H: HostHandler, A: Acceptor> {
+    sock: &'a UdpSocket,
+    acceptor: &'a mut A,
+    handler: &'a mut H,
+    status: &'a HostStatus,
+    opts: HostOptions,
+    active: Option<Active>,
+    /// Last ended session: late/reordered packets from it must not revive it.
+    ended: Option<(SocketAddr, u16)>,
+    scratch: [u8; MAX_PAYLOAD],
+    scratch_tx: [u8; MAX_PAYLOAD],
+    out: [u8; RECV_BUF],
+}
+
+/// Run the host loop until `stop` is set. Blocking; call from a dedicated
+/// thread. Only peers that complete the [`Acceptor`]'s handshake can inject.
+pub fn run_host<H: HostHandler, A: Acceptor>(
     socket: &UdpSocket,
-    cipher: &dyn PacketCipher,
+    acceptor: &mut A,
     opts: HostOptions,
     handler: &mut H,
     stop: &AtomicBool,
@@ -521,19 +782,20 @@ pub fn run_host<H: HostHandler>(
     } else {
         socket.set_read_timeout(Some(opts.tick))?;
     }
-    let mut buf = [0u8; RECV_BUF];
-    let mut scratch = [0u8; MAX_PAYLOAD];
-    let mut scratch_tx = [0u8; MAX_PAYLOAD];
-    let mut out = [0u8; MAX_PACKET];
-    let mut active: Option<Active> = None;
-    let mut last_tick = now_us();
-
-    let end = |active: &mut Option<Active>, handler: &mut H, reason: EndReason| {
-        if active.take().is_some() {
-            handler.on_session_end(reason);
-            status.active.store(false, Ordering::Release);
-        }
+    let mut l = HostLoop {
+        sock: socket,
+        acceptor,
+        handler,
+        status,
+        opts,
+        active: None,
+        ended: None,
+        scratch: [0; MAX_PAYLOAD],
+        scratch_tx: [0; MAX_PAYLOAD],
+        out: [0; RECV_BUF],
     };
+    let mut buf = [0u8; RECV_BUF];
+    let mut last_tick = now_us();
 
     while !stop.load(Ordering::Acquire) {
         let recv = socket.recv_from(&mut buf);
@@ -541,125 +803,141 @@ pub fn run_host<H: HostHandler>(
         match recv {
             Ok((n, peer)) => {
                 if let Some(pkt) = buf.get(..n) {
-                    handle_host_packet(
-                        pkt,
-                        peer,
-                        now,
-                        cipher,
-                        &mut active,
-                        handler,
-                        &mut scratch,
-                        status,
-                        opts.timeout_us,
-                    );
+                    l.packet(pkt, peer, now);
                 }
             }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::Interrupted
-                        | io::ErrorKind::ConnectionReset
-                ) =>
-            {
+            Err(e) if transient(&e) => {
                 if opts.busy_poll {
                     std::hint::spin_loop();
                 }
             }
             Err(e) => {
-                end(&mut active, handler, EndReason::Shutdown);
+                l.end(EndReason::Shutdown);
                 return Err(e);
             }
         }
+        l.flush();
+        if now.saturating_sub(last_tick) >= 10_000 {
+            last_tick = now;
+            if l.active
+                .as_ref()
+                .is_some_and(|a| a.session.is_timed_out(now))
+            {
+                l.end(EndReason::Timeout);
+            }
+        }
+    }
+    l.end(EndReason::Shutdown);
+    Ok(())
+}
 
-        if let Some(a) = active.as_mut() {
+impl<H: HostHandler, A: Acceptor> HostLoop<'_, H, A> {
+    fn end(&mut self, reason: EndReason) {
+        if let Some(a) = self.active.take() {
+            self.ended = Some((a.peer, a.session.session()));
+            self.handler.on_session_end(reason);
+            self.status.active.store(false, Ordering::Release);
+        }
+    }
+
+    fn start(
+        &mut self,
+        peer: SocketAddr,
+        session: u16,
+        cipher: Arc<dyn PacketCipher>,
+        name: &str,
+        now: u64,
+    ) {
+        if self.active.is_some() {
+            self.end(EndReason::Replaced);
+        }
+        self.active = Some(Active {
+            peer,
+            session: HostSession::new(session, self.opts.timeout_us, now),
+            replay: ReplayWindow::new(),
+            cipher,
+        });
+        self.handler.on_session_start(peer, session, name);
+        self.status.active.store(true, Ordering::Release);
+    }
+
+    fn reject(&self) {
+        self.status.rejected.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn flush(&mut self) {
+        if let Some(a) = self.active.as_mut() {
             while let Some((h, p)) = a.session.poll() {
-                if let Ok(n) = seal_packet(cipher, &h, &p, &mut scratch_tx, &mut out) {
-                    if let Some(pkt) = out.get(..n) {
-                        let _ = socket.send_to(pkt, a.peer);
+                if let Ok(n) = seal_packet(&*a.cipher, &h, &p, &mut self.scratch_tx, &mut self.out)
+                {
+                    if let Some(pkt) = self.out.get(..n) {
+                        let _ = self.sock.send_to(pkt, a.peer);
                     }
                 }
             }
         }
-        // Housekeeping at most every tick.
-        if now.saturating_sub(last_tick) >= 10_000 {
-            last_tick = now;
-            if active.as_ref().is_some_and(|a| a.session.is_timed_out(now)) {
-                end(&mut active, handler, EndReason::Timeout);
-            }
-        }
     }
-    end(&mut active, handler, EndReason::Shutdown);
-    Ok(())
-}
 
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn handle_host_packet<H: HostHandler>(
-    pkt: &[u8],
-    peer: SocketAddr,
-    now: u64,
-    cipher: &dyn PacketCipher,
-    active: &mut Option<Active>,
-    handler: &mut H,
-    scratch: &mut [u8; MAX_PAYLOAD],
-    status: &HostStatus,
-    timeout_us: u64,
-) {
-    if pkt.len() < HEADER_LEN {
-        status.rejected.fetch_add(1, Ordering::Relaxed);
-        return;
-    }
-    let Ok((hdr, _)) = Header::decode(pkt) else {
-        status.rejected.fetch_add(1, Ordering::Relaxed);
-        return;
-    };
-    let same = active
-        .as_ref()
-        .is_some_and(|a| a.peer == peer && a.session.session() == hdr.session);
-    if !same {
-        // Only take over an idle/ended slot. Unauthenticated until Fase 7.
-        let can_replace = active.as_ref().is_none_or(|a| a.session.is_timed_out(now));
-        if !can_replace {
-            status.rejected.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        let mut probe = ReplayWindow::new();
-        let mut tmp = [0u8; MAX_PAYLOAD];
-        if open_packet(cipher, &mut probe, pkt, &mut tmp).is_err() {
-            status.rejected.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        if active.take().is_some() {
-            handler.on_session_end(EndReason::Replaced);
-        }
-        *active = Some(Active {
-            peer,
-            session: HostSession::new(hdr.session, timeout_us, now),
-            replay: ReplayWindow::new(),
-        });
-        handler.on_session_start(peer, hdr.session);
-        status.active.store(true, Ordering::Release);
-    }
-    let Some(a) = active.as_mut() else { return };
-    match open_packet(cipher, &mut a.replay, pkt, scratch) {
-        Ok((h, p)) => {
-            status.packets.fetch_add(1, Ordering::Relaxed);
-            let mut w = ByeWatch {
-                inner: handler,
-                bye: false,
-            };
-            a.session.on_payload(h.packet_no, &p, now, &mut w);
-            if w.bye {
-                // ACK the BYE is pointless; just end.
-                *active = None;
-                handler.on_session_end(EndReason::Bye);
-                status.active.store(false, Ordering::Release);
+    #[inline]
+    fn packet(&mut self, pkt: &[u8], peer: SocketAddr, now: u64) {
+        let Ok((hdr, body)) = Header::decode(pkt) else {
+            return self.reject();
+        };
+        if hdr.kind != kind::DATA {
+            match self.acceptor.on_handshake(peer, &hdr, body, &mut self.out) {
+                HsOutcome::Ignore => self.reject(),
+                HsOutcome::Reply(n) => {
+                    if let Some(r) = self.out.get(..n) {
+                        let _ = self.sock.send_to(r, peer);
+                    }
+                }
+                HsOutcome::Established {
+                    cipher,
+                    client_name,
+                } => self.start(peer, hdr.session, cipher, &client_name, now),
             }
+            return;
         }
-        Err(_) => {
-            status.rejected.fetch_add(1, Ordering::Relaxed);
+        let same = self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.peer == peer && a.session.session() == hdr.session);
+        if !same {
+            // Unknown session: only the Null acceptor (tests) allows implicit
+            // sessions, and only into an idle slot.
+            let Some(cipher) = self.acceptor.implicit_cipher() else {
+                return self.reject();
+            };
+            if self
+                .active
+                .as_ref()
+                .is_some_and(|a| !a.session.is_timed_out(now))
+                || self.ended == Some((peer, hdr.session))
+            {
+                return self.reject();
+            }
+            let mut probe = ReplayWindow::new();
+            if open_packet(&*cipher, &mut probe, pkt, &mut self.scratch).is_err() {
+                return self.reject();
+            }
+            self.start(peer, hdr.session, cipher, "", now);
+        }
+        let Some(a) = self.active.as_mut() else {
+            return;
+        };
+        match open_packet(&*a.cipher, &mut a.replay, pkt, &mut self.scratch) {
+            Ok((h, p)) => {
+                self.status.packets.fetch_add(1, Ordering::Relaxed);
+                let mut w = ByeWatch {
+                    inner: &mut *self.handler,
+                    bye: false,
+                };
+                a.session.on_payload(h.packet_no, &p, now, &mut w);
+                if w.bye {
+                    self.end(EndReason::Bye);
+                }
+            }
+            Err(_) => self.reject(),
         }
     }
 }
