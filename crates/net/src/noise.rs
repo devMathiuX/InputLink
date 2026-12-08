@@ -451,6 +451,24 @@ impl Connector for NoiseConnector {
 /// Called when the host authorizes a new client during a pairing window.
 pub type OnClientPaired = Box<dyn FnMut(PubKey, &str) + Send>;
 
+/// Why the host refused a handshake (for the UI/log).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reject {
+    /// HS1 did not authenticate: wrong pairing code (or another install).
+    WrongCode,
+    /// Correct code, but the client key is not authorized and no pairing
+    /// window is open.
+    NotAuthorized {
+        /// Name the client sent.
+        name: String,
+        /// Client static key.
+        key: PubKey,
+    },
+}
+
+/// Called when the host refuses a handshake.
+pub type OnReject = Box<dyn FnMut(SocketAddr, Reject) + Send>;
+
 struct Pending {
     peer: SocketAddr,
     session: u16,
@@ -468,6 +486,7 @@ pub struct NoiseAcceptor {
     authorized: HashMap<PubKey, String>,
     pairing_until: Option<Instant>,
     on_pair: Option<OnClientPaired>,
+    on_reject: Option<OnReject>,
     pending: Vec<Pending>,
     tokens: f64,
     last_refill: Instant,
@@ -490,6 +509,7 @@ impl NoiseAcceptor {
             authorized,
             pairing_until: None,
             on_pair: None,
+            on_reject: None,
             pending: Vec::new(),
             tokens: HS1_RATE,
             last_refill: Instant::now(),
@@ -501,6 +521,18 @@ impl NoiseAcceptor {
     pub fn open_pairing(&mut self, window: Duration, on_pair: OnClientPaired) {
         self.pairing_until = Some(Instant::now() + window);
         self.on_pair = Some(on_pair);
+    }
+
+    /// Report refused handshakes.
+    pub fn set_on_reject(&mut self, cb: OnReject) {
+        self.on_reject = Some(cb);
+    }
+
+    fn reject(&mut self, peer: SocketAddr, why: Reject) {
+        self.unauthorized += 1;
+        if let Some(cb) = self.on_reject.as_mut() {
+            cb(peer, why);
+        }
     }
 
     fn pairing_open(&self) -> bool {
@@ -544,7 +576,7 @@ impl NoiseAcceptor {
         let mut scratch = [0u8; 64];
         if hs.read_message(body, &mut scratch).is_err() {
             // Wrong pairing code (or garbage): no DH was done.
-            self.unauthorized += 1;
+            self.reject(peer, Reject::WrongCode);
             return HsOutcome::Ignore;
         }
         let mut info = [0u8; 64];
@@ -597,7 +629,7 @@ impl NoiseAcceptor {
         };
         if !self.authorized.contains_key(&remote) {
             if !self.pairing_open() {
-                self.unauthorized += 1;
+                self.reject(peer, Reject::NotAuthorized { name, key: remote });
                 return HsOutcome::Ignore;
             }
             self.authorized.insert(remote, name.clone());

@@ -50,7 +50,8 @@ jobs:
         run: |
           name="inputlink-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}"
           mkdir -p "dist/$name"
-          cp target/release/inputlink README.md config.example.toml packaging/linux/70-inputlink.rules "dist/$name/"
+          cp target/release/inputlink target/release/inputlink-gui README.md config.example.toml \
+             packaging/linux/70-inputlink.rules packaging/linux/inputlink.desktop "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
       - name: .deb
         run: |
@@ -76,8 +77,12 @@ jobs:
         shell: pwsh
         run: |
           $name = "inputlink-$env:GITHUB_REF_NAME-windows-x86_64"
-          New-Item -ItemType Directory -Force "dist/$name" | Out-Null
-          Copy-Item target/release/inputlink.exe, README.md, config.example.toml "dist/$name/"
+          New-Item -ItemType Directory -Force "dist/$name/linea-de-comandos" | Out-Null
+          # Double-click app at the top; the CLI in a subfolder (same name
+          # differing only in case would clash on Windows).
+          Copy-Item target/release/inputlink-gui.exe "dist/$name/InputLink.exe"
+          Copy-Item target/release/inputlink.exe "dist/$name/linea-de-comandos/"
+          Copy-Item README.md, config.example.toml "dist/$name/"
           Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
       - uses: actions/upload-artifact@v4
         with:
@@ -96,22 +101,28 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked -p inputlink --target aarch64-apple-darwin
       - run: cargo build --release --locked -p inputlink --target x86_64-apple-darwin
-      - name: universal binary + ad-hoc signature
+      - name: InputLink.app (universal) + CLI, ad-hoc signature
         run: |
           name="inputlink-${GITHUB_REF_NAME}-macos-universal"
-          mkdir -p "dist/$name"
-          lipo -create -output "dist/$name/inputlink" \
-            target/aarch64-apple-darwin/release/inputlink \
-            target/x86_64-apple-darwin/release/inputlink
+          app="dist/$name/InputLink.app"
+          mkdir -p "$app/Contents/MacOS"
+          for b in inputlink inputlink-gui; do
+            lipo -create -output "$app/Contents/MacOS/$b" \
+              target/aarch64-apple-darwin/release/$b \
+              target/x86_64-apple-darwin/release/$b
+          done
+          version="${GITHUB_REF_NAME#v}"
+          sed "s|<string>0.1.0</string>|<string>${version}</string>|" packaging/macos/Info.plist > "$app/Contents/Info.plist"
           # Ad-hoc: required to run on Apple Silicon; NOT a Developer ID
           # signature, so Gatekeeper still warns (see README).
-          codesign --force --sign - "dist/$name/inputlink"
+          codesign --force --deep --sign - "$app"
           cp README.md config.example.toml "dist/$name/"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          # zip keeps the bundle's permissions and signature (ditto).
+          (cd dist && ditto -c -k --keepParent "$name" "$name.zip")
       - uses: actions/upload-artifact@v4
         with:
           name: macos-universal
-          path: dist/*.tar.gz
+          path: dist/*.zip
 
   publish:
     needs: [linux, windows, macos]

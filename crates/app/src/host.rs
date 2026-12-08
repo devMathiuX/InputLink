@@ -1,11 +1,24 @@
 //! Host side: protocol events → injector, with stuck-key protection.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use inputlink_core::{MouseMode, PressedState, ReliableEvent};
 use inputlink_net::{EndReason, HostHandler, HostSink};
 use inputlink_platform::InputInjector;
 use tracing::{info, warn};
+
+/// State shared with a UI.
+#[derive(Debug, Default)]
+pub struct HostShared {
+    /// A client has a session.
+    pub connected: AtomicBool,
+    /// The client is controlling this machine right now.
+    pub controlled: AtomicBool,
+    /// Name of the connected client.
+    pub client: Mutex<String>,
+}
 
 /// Wraps an injector and remembers every key/button it pressed, so it can
 /// always release them (session end, LEAVE, BYE, timeout, drop).
@@ -14,6 +27,7 @@ pub struct HostSide<I: InputInjector> {
     pressed: PressedState,
     mode: MouseMode,
     controlled: bool,
+    shared: Arc<HostShared>,
 }
 
 impl<I: InputInjector> HostSide<I> {
@@ -24,7 +38,18 @@ impl<I: InputInjector> HostSide<I> {
             pressed: PressedState::new(),
             mode: MouseMode::Relative,
             controlled: false,
+            shared: Arc::default(),
         }
+    }
+
+    /// Shared state for a UI.
+    pub fn shared(&self) -> Arc<HostShared> {
+        Arc::clone(&self.shared)
+    }
+
+    fn set_controlled(&mut self, c: bool) {
+        self.controlled = c;
+        self.shared.controlled.store(c, Ordering::Release);
     }
 
     /// Keys/buttons currently held by us.
@@ -86,12 +111,12 @@ impl<I: InputInjector> HostSink for HostSide<I> {
             ReliableEvent::ReleaseAll => self.release_all(),
             ReliableEvent::Enter(m) => {
                 self.mode = m;
-                self.controlled = true;
+                self.set_controlled(true);
                 warn!(mode = ?m, "⚠ ESTE EQUIPO ESTÁ SIENDO CONTROLADO REMOTAMENTE");
             }
             ReliableEvent::Leave => {
                 self.release_all();
-                self.controlled = false;
+                self.set_controlled(false);
                 info!("el cliente devolvió el control");
             }
             ReliableEvent::SetMode(m) => {
@@ -106,12 +131,17 @@ impl<I: InputInjector> HostSink for HostSide<I> {
 impl<I: InputInjector> HostHandler for HostSide<I> {
     fn on_session_start(&mut self, peer: SocketAddr, session: u16, client: &str) {
         warn!(%peer, client, session, "⚠ cliente conectado: puede controlar este equipo");
+        if let Ok(mut g) = self.shared.client.lock() {
+            *g = client.to_owned();
+        }
+        self.shared.connected.store(true, Ordering::Release);
     }
 
     fn on_session_end(&mut self, reason: EndReason) {
         let n = self.pressed.count();
         self.release_all();
-        self.controlled = false;
+        self.set_controlled(false);
+        self.shared.connected.store(false, Ordering::Release);
         info!(?reason, liberadas = n, "sesión terminada");
     }
 }

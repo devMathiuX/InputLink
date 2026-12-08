@@ -19,7 +19,7 @@ use inputlink_hotkeys::{Hotkey, Match, Matcher};
 use inputlink_net::LinkStatus;
 use inputlink_net::TxCmd;
 use inputlink_platform::{CaptureControl, CaptureHandler, PointerPos, Verdict};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use tracing::{info, warn};
 
 use crate::config::{ClientCfg, Edge};
@@ -35,6 +35,47 @@ pub const SENS_MAX: f64 = 10.0;
 const POINTER_POLL: Duration = Duration::from_millis(1);
 /// Pixels the cursor must move away from the edge to re-arm it.
 const EDGE_REARM_PX: f64 = 4.0;
+
+/// State shared with a UI (atomics only; written on state changes, never per
+/// motion event).
+#[derive(Debug)]
+pub struct ClientShared {
+    /// Controlling the host.
+    pub remote: AtomicBool,
+    /// Paused.
+    pub paused: AtomicBool,
+    /// 0 = relative, 1 = absolute.
+    pub mode: AtomicU8,
+    /// Current sensitivity (`f64` bits).
+    pub sensitivity: AtomicU64,
+    /// Sensitivity requested by the UI (`f64` bits, NaN = none).
+    pub sensitivity_request: AtomicU64,
+}
+
+impl Default for ClientShared {
+    fn default() -> Self {
+        Self {
+            remote: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            mode: AtomicU8::new(0),
+            sensitivity: AtomicU64::new(1f64.to_bits()),
+            sensitivity_request: AtomicU64::new(f64::NAN.to_bits()),
+        }
+    }
+}
+
+impl ClientShared {
+    /// Ask the pipeline to change sensitivity (applied within ~50–100 ms).
+    pub fn request_sensitivity(&self, s: f64) {
+        self.sensitivity_request
+            .store(s.clamp(SENS_MIN, SENS_MAX).to_bits(), Ordering::Release);
+    }
+
+    /// Current sensitivity.
+    pub fn sensitivity(&self) -> f64 {
+        f64::from_bits(self.sensitivity.load(Ordering::Acquire))
+    }
+}
 
 /// Source of the local cursor position (injectable for tests).
 pub type PointerSource = Box<dyn FnMut() -> Option<PointerPos> + Send>;
@@ -133,6 +174,7 @@ pub struct Pipeline {
     entry: Option<(f64, f64)>,
     // Dead-reckoning cursor when the OS gives no position (Linux).
     dead_reckon: Option<(f64, f64, f64, f64)>,
+    shared: Arc<ClientShared>,
     dropped: u64,
 }
 
@@ -172,8 +214,33 @@ impl Pipeline {
                 let (w, h) = (f64::from(w), f64::from(h));
                 (w / 2.0, h / 2.0, w, h)
             }),
+            shared: Arc::new(ClientShared::default()),
             dropped: 0,
-        })
+        }
+        .published())
+    }
+
+    /// Shared state for a UI.
+    pub fn shared(&self) -> Arc<ClientShared> {
+        Arc::clone(&self.shared)
+    }
+
+    fn published(self) -> Self {
+        self.publish();
+        self
+    }
+
+    /// Mirror state into [`ClientShared`] (only on state changes).
+    fn publish(&self) {
+        let s = &self.shared;
+        s.remote.store(self.remote, Ordering::Release);
+        s.paused.store(self.paused, Ordering::Release);
+        s.mode.store(
+            u8::from(self.mode == MouseMode::Absolute),
+            Ordering::Release,
+        );
+        s.sensitivity
+            .store(self.scaler.sensitivity().to_bits(), Ordering::Release);
     }
 
     /// Replace the local cursor source (tests, or platforms with a better API).
@@ -236,6 +303,7 @@ impl Pipeline {
             let (nx, ny) = abs_coords(self.vpos);
             self.send(TxCmd::Abs(nx, ny));
         }
+        self.publish();
         info!(mode = ?self.mode, sens = self.scaler.sensitivity(), "▶ control en el HOST");
     }
 
@@ -252,6 +320,7 @@ impl Pipeline {
         self.edge_armed = false;
         self.entry = None;
         self.ctl.set_grab(false);
+        self.publish();
         self.ctl.set_lock_cursor(false);
     }
 
@@ -265,6 +334,11 @@ impl Pipeline {
     }
 
     fn action(&mut self, a: Action) {
+        self.action_inner(a);
+        self.publish();
+    }
+
+    fn action_inner(&mut self, a: Action) {
         match a {
             Action::Panic => self.panic_release(),
             Action::Toggle => {
@@ -527,6 +601,16 @@ impl CaptureHandler for Pipeline {
     }
 
     fn on_idle(&mut self) {
+        let req = f64::from_bits(
+            self.shared
+                .sensitivity_request
+                .swap(f64::NAN.to_bits(), Ordering::AcqRel),
+        );
+        if !req.is_nan() {
+            self.scaler.set_sensitivity(req.clamp(SENS_MIN, SENS_MAX));
+            self.publish();
+            info!(sensitivity = self.scaler.sensitivity(), "sensibilidad");
+        }
         self.housekeeping();
     }
 }

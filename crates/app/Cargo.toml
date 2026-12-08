@@ -16,8 +16,11 @@ Comparte teclado y mouse entre equipos de la LAN con latencia mínima \
 (pensado para gaming). Cifrado Noise y emparejamiento por código. \
 La regla udev se instala en /usr/share/inputlink y NO se activa sola: \
 ver /usr/share/doc/inputlink/README.md."""
+depends = "$auto, libxkbcommon-x11-0, libgl1"
 assets = [
     ["target/release/inputlink", "usr/bin/", "755"],
+    ["target/release/inputlink-gui", "usr/bin/", "755"],
+    ["../../packaging/linux/inputlink.desktop", "usr/share/applications/", "644"],
     ["../../packaging/linux/70-inputlink.rules", "usr/share/inputlink/", "644"],
     ["../../README.md", "usr/share/doc/inputlink/", "644"],
     ["../../config.example.toml", "usr/share/doc/inputlink/", "644"],
@@ -27,14 +30,29 @@ assets = [
 name = "inputlink"
 path = "src/main.rs"
 
+[[bin]]
+name = "inputlink-gui"
+path = "src/bin/gui.rs"
+required-features = ["gui"]
+
 [features]
-default = ["fast-crypto"]
+default = ["fast-crypto", "gui"]
 # Faster ChaCha20-Poly1305 via ring (see crates/net/Cargo.toml).
 fast-crypto = ["inputlink-net/fast-crypto"]
+# Graphical app (`inputlink-gui`, also `inputlink gui`).
+gui = ["dep:eframe"]
 
 [dependencies]
+# GUI: egui/eframe. Pure Rust, one crate for Windows/macOS/Linux (X11 and
+# Wayland), no webview or C++ toolkit; it repaints only on input or when
+# asked (status refresh 4 times per second), so idle CPU stays near 0. It runs
+# on the main thread and only reads atomics: never on the input path.
+eframe = { version = "0.38", optional = true, default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 # mDNS discovery (named in the spec); own thread, no async runtime.
 mdns-sd = "0.22"
+# List local interface addresses to show the host IP. Already in the tree
+# (mdns-sd depends on it), so it adds no new crate.
+if-addrs = "0.15"
 inputlink-core.workspace = true
 inputlink-net.workspace = true
 inputlink-hotkeys.workspace = true
