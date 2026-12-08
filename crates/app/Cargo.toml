@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+default-run = "inputlink"
 
 [package.metadata.deb]
 name = "inputlink"
