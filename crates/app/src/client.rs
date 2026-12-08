@@ -18,7 +18,7 @@ use inputlink_core::{InputEvent, MouseMode, PressedState, ReliableEvent, Subpixe
 use inputlink_hotkeys::{Hotkey, Match, Matcher};
 use inputlink_net::LinkStatus;
 use inputlink_net::TxCmd;
-use inputlink_platform::{CaptureControl, CaptureHandler, Verdict};
+use inputlink_platform::{CaptureControl, CaptureHandler, PointerPos, Verdict};
 use std::sync::atomic::Ordering;
 use tracing::{info, warn};
 
@@ -26,6 +26,19 @@ use crate::config::{ClientCfg, Edge};
 
 /// Auto-return to local after this long without a connection.
 pub const OFFLINE_RELEASE: Duration = Duration::from_millis(1000);
+/// Sensitivity range exposed to users (spec: 0.1–10).
+pub const SENS_MIN: f64 = 0.1;
+/// Upper sensitivity bound.
+pub const SENS_MAX: f64 = 10.0;
+
+/// Minimum interval between local cursor queries (edge switching).
+const POINTER_POLL: Duration = Duration::from_millis(1);
+/// Pixels the cursor must move away from the edge to re-arm it.
+const EDGE_REARM_PX: f64 = 4.0;
+
+/// Source of the local cursor position (injectable for tests).
+pub type PointerSource = Box<dyn FnMut() -> Option<PointerPos> + Send>;
+
 /// Force a pending switch if a key-up never arrives.
 const PENDING_SWITCH_MAX: Duration = Duration::from_millis(1500);
 
@@ -112,6 +125,14 @@ pub struct Pipeline {
     vpos: (f64, f64),
     edge_switch: bool,
     host_edge: Edge,
+    edge_margin: f64,
+    // Outgoing edge switching (local → host).
+    pointer: PointerSource,
+    last_poll: Option<Instant>,
+    edge_armed: bool,
+    entry: Option<(f64, f64)>,
+    // Dead-reckoning cursor when the OS gives no position (Linux).
+    dead_reckon: Option<(f64, f64, f64, f64)>,
     dropped: u64,
 }
 
@@ -142,8 +163,22 @@ impl Pipeline {
             vpos: (0.5, 0.5),
             edge_switch: cfg.screens.edge_switch,
             host_edge: cfg.screens.host_edge,
+            edge_margin: f64::from(cfg.screens.edge_margin),
+            pointer: Box::new(inputlink_platform::pointer_position),
+            last_poll: None,
+            edge_armed: false,
+            entry: None,
+            dead_reckon: cfg.screens.local_screen.map(|[w, h]| {
+                let (w, h) = (f64::from(w), f64::from(h));
+                (w / 2.0, h / 2.0, w, h)
+            }),
             dropped: 0,
         })
+    }
+
+    /// Replace the local cursor source (tests, or platforms with a better API).
+    pub fn set_pointer_source(&mut self, src: PointerSource) {
+        self.pointer = src;
     }
 
     /// Snapshot of the state.
@@ -191,11 +226,16 @@ impl Pipeline {
         self.remote = true;
         self.paused = false;
         self.scaler.reset();
-        self.vpos = (0.5, 0.5);
+        self.vpos = self.entry.take().unwrap_or((0.5, 0.5));
         self.seen_gen = self.link.generation.load(Ordering::Acquire);
         self.send(TxCmd::Reliable(ReliableEvent::Enter(self.mode)));
         self.ctl.set_grab(true);
         self.ctl.set_lock_cursor(self.lock);
+        if self.mode == MouseMode::Absolute {
+            // Place the host cursor where we crossed (or centred).
+            let (nx, ny) = abs_coords(self.vpos);
+            self.send(TxCmd::Abs(nx, ny));
+        }
         info!(mode = ?self.mode, sens = self.scaler.sensitivity(), "▶ control en el HOST");
     }
 
@@ -208,6 +248,9 @@ impl Pipeline {
             info!("◀ control LOCAL");
         }
         self.remote = false;
+        // Wherever the cursor is now, it must leave the edge before re-arming.
+        self.edge_armed = false;
+        self.entry = None;
         self.ctl.set_grab(false);
         self.ctl.set_lock_cursor(false);
     }
@@ -254,7 +297,8 @@ impl Pipeline {
                 } else {
                     -self.step
                 };
-                let s = ((self.scaler.sensitivity() + d) * 1000.0).round() / 1000.0;
+                let s = (((self.scaler.sensitivity() + d) * 1000.0).round() / 1000.0)
+                    .clamp(SENS_MIN, SENS_MAX);
                 self.scaler.set_sensitivity(s);
                 info!(sensitivity = self.scaler.sensitivity(), "sensibilidad");
             }
@@ -362,10 +406,88 @@ impl Pipeline {
             self.go_local();
             return;
         }
-        let nx = (self.vpos.0 * 65535.0).round() as u16;
-        let ny = (self.vpos.1 * 65535.0).round() as u16;
+        let (nx, ny) = abs_coords(self.vpos);
         self.send(TxCmd::Abs(nx, ny));
     }
+
+    /// Outgoing edge switching while local: when the local cursor reaches
+    /// the configured edge, take control and enter the host at the
+    /// matching position on its opposite edge.
+    fn edge_out(&mut self, dx: i32, dy: i32) {
+        let pos = match self.dead_reckon.as_mut() {
+            None => {
+                let now = Instant::now();
+                if self.last_poll.is_some_and(|t| now - t < POINTER_POLL) {
+                    return;
+                }
+                self.last_poll = Some(now);
+                match (self.pointer)() {
+                    Some(p) => p,
+                    None => return,
+                }
+            }
+            Some((x, y, w, h)) => {
+                // Approximate: raw deltas without the OS acceleration curve;
+                // saturating at the bounds re-syncs it against real edges.
+                *x = (*x + f64::from(dx)).clamp(0.0, *w - 1.0);
+                *y = (*y + f64::from(dy)).clamp(0.0, *h - 1.0);
+                PointerPos {
+                    x: *x,
+                    y: *y,
+                    left: 0.0,
+                    top: 0.0,
+                    right: *w,
+                    bottom: *h,
+                }
+            }
+        };
+        if let Some(entry) = edge_hit(&pos, self.host_edge, self.edge_margin, &mut self.edge_armed)
+        {
+            self.entry = Some(entry);
+            self.go_remote();
+            if !self.remote && self.pending_remote.is_none() {
+                self.entry = None;
+            }
+        }
+    }
+}
+
+#[inline]
+fn abs_coords(v: (f64, f64)) -> (u16, u16) {
+    (
+        (v.0.clamp(0.0, 1.0) * 65535.0).round() as u16,
+        (v.1.clamp(0.0, 1.0) * 65535.0).round() as u16,
+    )
+}
+
+/// Edge detection with hysteresis. Returns the normalised entry point on
+/// the host when the cursor is within `margin` px of `edge` and armed.
+/// Disarms on hit; re-arms after moving [`EDGE_REARM_PX`] beyond the margin.
+pub fn edge_hit(p: &PointerPos, edge: Edge, margin: f64, armed: &mut bool) -> Option<(f64, f64)> {
+    let w = (p.right - p.left).max(1.0);
+    let h = (p.bottom - p.top).max(1.0);
+    let fx = ((p.x - p.left) / w).clamp(0.0, 1.0);
+    let fy = ((p.y - p.top) / h).clamp(0.0, 1.0);
+    let dist = match edge {
+        Edge::Right => p.right - 1.0 - p.x,
+        Edge::Left => p.x - p.left,
+        Edge::Bottom => p.bottom - 1.0 - p.y,
+        Edge::Top => p.y - p.top,
+    };
+    if dist > margin + EDGE_REARM_PX {
+        *armed = true;
+        return None;
+    }
+    if dist > margin || !*armed {
+        return None;
+    }
+    *armed = false;
+    Some(match edge {
+        Edge::Right => (0.0, fy),
+        Edge::Left => (1.0, fy),
+        Edge::Bottom => (fx, 0.0),
+        Edge::Top => (fx, 1.0),
+    })
 }
 
 impl CaptureHandler for Pipeline {
@@ -386,6 +508,14 @@ impl CaptureHandler for Pipeline {
                     self.forward(ev);
                     Verdict::Block
                 } else {
+                    if let InputEvent::MouseMove { dx, dy } = ev
+                        && !self.remote
+                        && self.edge_switch
+                        && self.mode == MouseMode::Absolute
+                        && self.pending_remote.is_none()
+                    {
+                        self.edge_out(dx, dy);
+                    }
                     Verdict::Pass
                 }
             }
@@ -404,5 +534,69 @@ impl CaptureHandler for Pipeline {
 impl Drop for Pipeline {
     fn drop(&mut self) {
         self.go_local();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(x: f64, y: f64) -> PointerPos {
+        PointerPos {
+            x,
+            y,
+            left: -1920.0,
+            top: 0.0,
+            right: 1920.0,
+            bottom: 1080.0,
+        }
+    }
+
+    #[test]
+    fn edge_hysteresis_and_entry_points() {
+        let mut armed = false;
+        // Starts disarmed even at the edge.
+        assert_eq!(
+            edge_hit(&at(1919.0, 540.0), Edge::Right, 1.0, &mut armed),
+            None
+        );
+        // Inside the re-arm band: still disarmed.
+        assert_eq!(
+            edge_hit(&at(1916.0, 540.0), Edge::Right, 1.0, &mut armed),
+            None
+        );
+        assert!(!armed);
+        assert_eq!(
+            edge_hit(&at(1000.0, 540.0), Edge::Right, 1.0, &mut armed),
+            None
+        );
+        assert!(armed);
+        assert_eq!(
+            edge_hit(&at(1918.0, 540.0), Edge::Right, 1.0, &mut armed),
+            Some((0.0, 0.5))
+        );
+        assert!(!armed);
+        // Left edge of a multi-monitor desktop starting at negative X.
+        let mut armed = true;
+        assert_eq!(
+            edge_hit(&at(-1920.0, 0.0), Edge::Left, 1.0, &mut armed),
+            Some((1.0, 0.0))
+        );
+        let mut armed = true;
+        assert_eq!(
+            edge_hit(&at(0.0, 1079.0), Edge::Bottom, 0.0, &mut armed),
+            Some((0.5, 0.0))
+        );
+        let mut armed = true;
+        assert_eq!(
+            edge_hit(&at(0.0, 0.0), Edge::Top, 0.0, &mut armed),
+            Some((0.5, 1.0))
+        );
+    }
+
+    #[test]
+    fn abs_coords_clamp() {
+        assert_eq!(abs_coords((-1.0, 2.0)), (0, 65535));
+        assert_eq!(abs_coords((0.5, 0.0)), (32768, 0));
     }
 }

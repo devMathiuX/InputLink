@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use inputlink::client::Pipeline;
-use inputlink::config::ClientCfg;
+use inputlink::config::{ClientCfg, Edge, ModeCfg};
 use inputlink::host::HostSide;
 use inputlink_core::{InputEvent, KeyCode, MouseButton, keymap};
 use inputlink_net::link::HostStatus;
@@ -17,7 +17,8 @@ use inputlink_net::{
     ClientLink, ClientOptions, HostOptions, NullAcceptor, NullConnector, run_host,
 };
 use inputlink_platform::synthetic::{Injected, RecordingInjector};
-use inputlink_platform::{CaptureControl, CaptureHandler, Verdict};
+use inputlink_platform::{CaptureControl, CaptureHandler, PointerPos, Verdict};
+use std::sync::Mutex;
 
 fn k(n: &str) -> KeyCode {
     keymap::from_name(n).unwrap()
@@ -264,4 +265,88 @@ fn link_loss_returns_control_locally() {
     assert!(!r.pipe.state().remote, "must go local after link loss");
     assert!(!r.ctl.grab());
     assert!(t0.elapsed() < Duration::from_secs(3));
+}
+
+/// Absolute mode: pushing the local cursor into the right edge enters the
+/// host on its left edge at the same height; leaving through the host's
+/// left edge returns; the edge must be left before it fires again.
+#[test]
+fn edge_switch_round_trip() {
+    let mut cfg = ClientCfg {
+        default_mode: ModeCfg::Absolute,
+        ..ClientCfg::default()
+    };
+    cfg.screens.host_edge = Edge::Right;
+    let mut r = rig(cfg);
+    let cursor = Arc::new(Mutex::new((500.0f64, 270.0f64)));
+    {
+        let c = Arc::clone(&cursor);
+        r.pipe.set_pointer_source(Box::new(move || {
+            let (x, y) = *c.lock().unwrap();
+            Some(PointerPos {
+                x,
+                y,
+                left: 0.0,
+                top: 0.0,
+                right: 1920.0,
+                bottom: 1080.0,
+            })
+        }));
+    }
+    let mv = |p: &mut Pipeline, dx| {
+        std::thread::sleep(Duration::from_millis(2)); // pointer poll throttle
+        p.on_event(InputEvent::MouseMove { dx, dy: 0 })
+    };
+    // Arm (far from the edge), then hit it.
+    assert_eq!(mv(&mut r.pipe, 5), Verdict::Pass);
+    *cursor.lock().unwrap() = (1919.0, 270.0);
+    mv(&mut r.pipe, 5);
+    assert!(r.pipe.state().remote, "edge entered host");
+    assert!(r.ctl.grab());
+
+    // Host cursor placed at x=0, y=25 %.
+    let rec = r.rec.clone();
+    let mut abs = Vec::new();
+    assert!(wait_for(|| {
+        abs.extend(rec.take().into_iter().filter_map(|i| match i {
+            Injected::Abs(x, y) => Some((x, y)),
+            Injected::Event(_) => None,
+        }));
+        !abs.is_empty()
+    }));
+    assert_eq!(abs[0], (0, (0.25f64 * 65535.0).round() as u16));
+
+    // Moving left past the host's left edge returns to local.
+    assert_eq!(mv(&mut r.pipe, -50), Verdict::Block);
+    assert!(!r.pipe.state().remote, "returned through the opposite edge");
+
+    // Cursor still at the edge: must NOT bounce back until it leaves.
+    mv(&mut r.pipe, 5);
+    assert!(!r.pipe.state().remote, "no bounce");
+    *cursor.lock().unwrap() = (1800.0, 270.0);
+    mv(&mut r.pipe, -5);
+    *cursor.lock().unwrap() = (1919.0, 540.0);
+    mv(&mut r.pipe, 5);
+    assert!(r.pipe.state().remote, "re-armed after leaving the edge");
+}
+
+/// Relative mode never edge-switches.
+#[test]
+fn relative_mode_ignores_edges() {
+    let mut r = rig(ClientCfg::default());
+    r.pipe.set_pointer_source(Box::new(|| {
+        Some(PointerPos {
+            x: 1919.0,
+            y: 10.0,
+            left: 0.0,
+            top: 0.0,
+            right: 1920.0,
+            bottom: 1080.0,
+        })
+    }));
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(2));
+        r.pipe.on_event(InputEvent::MouseMove { dx: 10, dy: 0 });
+    }
+    assert!(!r.pipe.state().remote);
 }

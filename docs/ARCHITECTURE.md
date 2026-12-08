@@ -263,11 +263,17 @@ extendida) ↔ keycode virtual macOS`. Las búsquedas inversas son arrays
 
 ## 6. Limitaciones explícitas por plataforma
 
-* **Linux/Wayland, edge switching:** no existe API para leer la posición global
-  del cursor en Wayland sin el portal `InputCapture` (libei). Edge switching
-  saliente funciona en X11; en Wayland se usa el atajo. El regreso desde el host
-  sí funciona en todos lados (el cliente sigue un cursor virtual sobre la
-  pantalla del host).
+* **Edge switching saliente (local → host), solo en modo absoluto:**
+  Windows lee `GetCursorPos` + escritorio virtual; macOS `CGEventGetLocation` +
+  unión de pantallas activas (consultas limitadas a 1 por ms). Con histéresis:
+  tras volver, el cursor tiene que alejarse del borde antes de rearmarse.
+  **Linux:** evdev ve dispositivos, no el cursor del compositor, y Wayland no
+  expone la posición global sin el portal `InputCapture` (libei); leerla en X11
+  requeriría un crate extra (`x11rb`) fuera de la lista permitida. Alternativa
+  implementada: con `client.screens.local_screen` el cliente integra los deltas
+  crudos sobre un cursor estimado (aproximado, se resincroniza al empujar contra
+  el borde); sin eso, en Linux se usa el atajo. El regreso desde el host
+  funciona en todos lados (cursor virtual sobre la pantalla del host).
 * **macOS, raw input:** los deltas de `CGEventTap` vienen acelerados. Para raw de
   verdad se leen reportes HID con `IOHIDManager` (FFI manual a IOKit, sin crate
   extra); el event tap queda para suprimir y para el teclado.

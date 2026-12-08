@@ -302,9 +302,9 @@ impl Config {
     /// Check values and hotkey syntax.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let c = &self.client;
-        if !(0.01..=100.0).contains(&c.sensitivity) {
+        if !(crate::client::SENS_MIN..=crate::client::SENS_MAX).contains(&c.sensitivity) {
             return Err(ConfigError(
-                "client.sensitivity debe estar entre 0.01 y 100".into(),
+                "client.sensitivity debe estar entre 0.1 y 10".into(),
             ));
         }
         if !(0.001..=10.0).contains(&c.sensitivity_step) {

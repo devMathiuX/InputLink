@@ -256,3 +256,44 @@ pub fn native_injector(opts: &BackendOptions) -> Result<Box<dyn InputInjector + 
         ))
     }
 }
+
+/// Local pointer position and the bounds of the desktop that contains it,
+/// in OS screen coordinates (used for outgoing edge switching).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointerPos {
+    /// Cursor X.
+    pub x: f64,
+    /// Cursor Y.
+    pub y: f64,
+    /// Desktop left bound (inclusive).
+    pub left: f64,
+    /// Desktop top bound (inclusive).
+    pub top: f64,
+    /// Desktop right bound (exclusive).
+    pub right: f64,
+    /// Desktop bottom bound (exclusive).
+    pub bottom: f64,
+}
+
+/// Query the local cursor position.
+///
+/// * Windows: `GetCursorPos` + virtual-screen metrics.
+/// * macOS: `CGEventGetLocation` + union of active display bounds.
+/// * Linux: `None`. evdev sees devices, not the compositor's cursor, and
+///   X11/Wayland queries would need extra crates (Wayland exposes no global
+///   cursor position at all). The client falls back to dead reckoning
+///   with `local_screen` (see docs).
+pub fn pointer_position() -> Option<PointerPos> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::pointer_position()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::pointer_position()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        None
+    }
+}

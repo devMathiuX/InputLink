@@ -64,3 +64,32 @@ pub fn check_permissions(prompt: bool) -> Permissions {
 }
 
 pub(crate) const PERM_HINT: &str = "Ajustes del Sistema → Privacidad y seguridad → Accesibilidad y Monitoreo de entrada: habilitá inputlink (o la Terminal que lo ejecuta) y reiniciá el programa";
+
+/// Cursor position and the union of active display bounds.
+pub fn pointer_position() -> Option<crate::PointerPos> {
+    use core_graphics::display::CGDisplay;
+    use core_graphics::event::CGEvent;
+    use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+    let src = CGEventSource::new(CGEventSourceStateID::HIDSystemState).ok()?;
+    let at = CGEvent::new(src).ok()?.location();
+    let ids = CGDisplay::active_displays().ok()?;
+    let mut b: Option<(f64, f64, f64, f64)> = None;
+    for id in ids {
+        let r = CGDisplay::new(id).bounds();
+        let (l, t) = (r.origin.x, r.origin.y);
+        let (rr, bb) = (l + r.size.width, t + r.size.height);
+        b = Some(match b {
+            None => (l, t, rr, bb),
+            Some((a, c, d, e)) => (a.min(l), c.min(t), d.max(rr), e.max(bb)),
+        });
+    }
+    let (left, top, right, bottom) = b?;
+    Some(crate::PointerPos {
+        x: at.x,
+        y: at.y,
+        left,
+        top,
+        right,
+        bottom,
+    })
+}

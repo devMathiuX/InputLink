@@ -66,3 +66,32 @@ pub(crate) fn dpi_aware() {
     // SAFETY: process-wide setting; failure (already set) is harmless.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 }
+
+/// Cursor position within the virtual desktop.
+pub fn pointer_position() -> Option<crate::PointerPos> {
+    use ::windows::Win32::Foundation::POINT;
+    use ::windows::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+    let mut p = POINT::default();
+    // SAFETY: plain Win32 queries writing into a local POINT.
+    unsafe {
+        GetCursorPos(&mut p).ok()?;
+        let l = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let t = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        Some(crate::PointerPos {
+            x: f64::from(p.x),
+            y: f64::from(p.y),
+            left: f64::from(l),
+            top: f64::from(t),
+            right: f64::from(l + w),
+            bottom: f64::from(t + h),
+        })
+    }
+}

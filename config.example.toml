@@ -45,10 +45,13 @@ pause = "ctrl+alt+p"
 hosts = ["ctrl+alt+1", "ctrl+alt+2", "ctrl+alt+3"]
 
 [client.screens]
-edge_switch = true           # solo en modo absoluto
+edge_switch = true           # solo en modo absoluto (en relativo usá la hotkey)
 host_edge = "right"          # el host está a la derecha de esta pantalla
-edge_margin = 1
-# local_screen = [1920, 1080]  # Linux/Wayland: tamaño de la pantalla local
+edge_margin = 1              # px desde el borde que disparan el cambio
+# Linux: evdev no ve el cursor del compositor. Con local_screen se estima la
+# posición integrando deltas (aproximado: ignora la aceleración del sistema;
+# empujar contra el borde la resincroniza). Sin esto, en Linux solo hotkey.
+# local_screen = [1920, 1080]
 
 # ------------------------------------------------------------ SEGURIDAD ---
 [security]
