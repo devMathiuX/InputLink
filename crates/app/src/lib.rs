@@ -9,5 +9,6 @@
 pub mod client;
 pub mod config;
 pub mod host;
+pub mod mdns;
 pub mod run;
 pub mod trust;

@@ -306,6 +306,17 @@ extendida) ↔ keycode virtual macOS`. Las búsquedas inversas son arrays
   como el hook LL bloquea el movimiento, el cursor queda quieto y confinado con
   `ClipCursor`. Ocultarlo globalmente requiere `SetSystemCursor` (se restaura en
   el guard).
+* **Tray (bandeja del sistema), no implementado:** la crate habitual
+  (`tray-icon`) necesita GTK/libappindicator en Linux y el *main thread* con su
+  event loop en macOS (que en el cliente ya ocupa el run loop del `CGEventTap`),
+  y no se puede verificar desde el contenedor de desarrollo. El requisito
+  "mostrar que el equipo está siendo controlado" se cumple con el log del host
+  (`⚠ cliente conectado…` / `⚠ ESTE EQUIPO ESTÁ SIENDO CONTROLADO
+  REMOTAMENTE`). Alternativa propuesta: un crate `tray` separado que lea el
+  estado por IPC local, para no tocar los hilos de captura.
+* **mDNS:** anuncia `_inputlink._udp.local.` con la clave pública en el TXT
+  (`pk`). La clave de mDNS no se confía: solo sirve para reconocer un host ya
+  emparejado que cambió de IP; el handshake la verifica contra el pin.
 * **Anti-cheat kernel-level** (Vanguard, EAC, BattlEye, FACEIT) puede detectar
   entrada inyectada (`LLMHF_INJECTED`, dispositivos uinput virtuales) y bloquearla
   o banear. No hay forma "legítima" de evitarlo y este proyecto no lo intenta.

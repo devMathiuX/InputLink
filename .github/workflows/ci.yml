@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main, implementacion]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  build:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: tests
+        run: cargo test --workspace --locked
+      - name: release build
+        run: cargo build --release --locked -p inputlink
+      - name: bench smoke test (loopback, sin APIs de entrada)
+        run: cargo run --release --locked -p inputlink -- bench --events 2000
+      - uses: actions/upload-artifact@v4
+        with:
+          name: inputlink-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            target/release/inputlink
+            target/release/inputlink.exe
+          if-no-files-found: error
+
+  deb:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install cargo-deb --locked
+      - run: cargo deb -p inputlink --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: inputlink-deb
+          path: target/debian/*.deb
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace --locked

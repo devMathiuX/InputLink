@@ -52,8 +52,18 @@ fn set_ctrlc(f: impl Fn() + Send + 'static) {
     }
 }
 
+/// A host to connect to.
+#[derive(Clone, Copy, Debug)]
+pub struct Target {
+    /// Resolved address.
+    pub addr: SocketAddr,
+    /// Public key announced over mDNS (unverified; used only to find the
+    /// pairing of a host whose IP changed).
+    pub mdns_key: Option<inputlink_net::noise::PubKey>,
+}
+
 /// Resolve `[[client.hosts]]` (+ CLI overrides) to socket addresses.
-pub fn client_targets(cfg: &Config, cli_hosts: &[String]) -> Result<Vec<SocketAddr>, AnyError> {
+pub fn client_targets(cfg: &Config, cli_hosts: &[String]) -> Result<Vec<Target>, AnyError> {
     let mut out = Vec::new();
     let list: Vec<&str> = if cli_hosts.is_empty() {
         cfg.client
@@ -66,20 +76,23 @@ pub fn client_targets(cfg: &Config, cli_hosts: &[String]) -> Result<Vec<SocketAd
     };
     for a in list {
         if let Some(name) = a.strip_prefix("mdns:") {
-            out.push(crate::run::resolve_mdns(name)?);
+            let f = crate::mdns::resolve(name, Duration::from_secs(3))?;
+            info!(host = name, addr = %f.addr, "resuelto por mDNS");
+            out.push(Target {
+                addr: f.addr,
+                mdns_key: f.key,
+            });
         } else {
-            out.push(resolve(a).map_err(|e| format!("{a}: {e}"))?);
+            out.push(Target {
+                addr: resolve(a).map_err(|e| format!("{a}: {e}"))?,
+                mdns_key: None,
+            });
         }
     }
     if out.is_empty() {
         return Err("no hay hosts: usá --host IP:PUERTO o [[client.hosts]] en la config".into());
     }
     Ok(out)
-}
-
-/// mDNS resolution (Fase 8).
-pub fn resolve_mdns(name: &str) -> Result<SocketAddr, AnyError> {
-    Err(format!("mDNS no disponible en esta compilación (host {name:?})").into())
 }
 
 /// Run the client until Ctrl+C or a fatal capture error.

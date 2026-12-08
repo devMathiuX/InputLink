@@ -6,6 +6,22 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[package.metadata.deb]
+name = "inputlink"
+section = "utils"
+priority = "optional"
+extended-description = """\
+Comparte teclado y mouse entre equipos de la LAN con latencia mínima \
+(pensado para gaming). Cifrado Noise y emparejamiento por código. \
+La regla udev se instala en /usr/share/inputlink y NO se activa sola: \
+ver /usr/share/doc/inputlink/README.md."""
+assets = [
+    ["target/release/inputlink", "usr/bin/", "755"],
+    ["../../packaging/linux/70-inputlink.rules", "usr/share/inputlink/", "644"],
+    ["../../README.md", "usr/share/doc/inputlink/", "644"],
+    ["../../config.example.toml", "usr/share/doc/inputlink/", "644"],
+]
+
 [[bin]]
 name = "inputlink"
 path = "src/main.rs"
@@ -16,6 +32,8 @@ default = ["fast-crypto"]
 fast-crypto = ["inputlink-net/fast-crypto"]
 
 [dependencies]
+# mDNS discovery (named in the spec); own thread, no async runtime.
+mdns-sd = "0.22"
 inputlink-core.workspace = true
 inputlink-net.workspace = true
 inputlink-hotkeys.workspace = true

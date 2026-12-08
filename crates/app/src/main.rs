@@ -77,6 +77,12 @@ enum Cmd {
     },
     /// Mostrar la huella de este equipo y los pares conocidos.
     Trust,
+    /// Buscar hosts InputLink en la red local (mDNS).
+    Discover {
+        /// Segundos de búsqueda.
+        #[arg(long, default_value_t = 3)]
+        secs: u64,
+    },
     /// Medir latencia extremo a extremo en loopback (sin APIs de entrada).
     Bench {
         /// Eventos de movimiento.
@@ -123,24 +129,52 @@ fn real_main() -> Result<(), AnyError> {
     match cli.cmd {
         Cmd::Client { hosts, insecure } => {
             let targets = run::client_targets(&cfg, &hosts)?;
+            let addrs: Vec<_> = targets.iter().map(|t| t.addr).collect();
             if insecure {
                 tracing::warn!("--insecure: tráfico SIN cifrar ni autenticar");
-                return run::run_client(&cfg, targets, NullConnector);
+                return run::run_client(&cfg, addrs, NullConnector);
             }
             let dir = trust::state_dir(&cfg, &path);
             let id = trust::identity(&dir)?;
-            let known = trust::known_hosts(&dir)?;
+            let mut known = trust::known_hosts(&dir)?;
             for t in &targets {
-                if !known.contains_key(t) {
-                    tracing::warn!(host = %t, "host no emparejado: `inputlink pair {t} <CÓDIGO>`");
+                if known.contains_key(&t.addr) {
+                    continue;
+                }
+                // Paired host that changed IP: recognised by its mDNS key
+                // (the handshake still verifies it against the pin).
+                let moved = t
+                    .mdns_key
+                    .and_then(|k| known.values().find(|h| h.pinned == Some(k)).cloned());
+                match moved {
+                    Some(h) => {
+                        tracing::info!(addr = %t.addr, "host emparejado con IP nueva (mDNS)");
+                        known.insert(t.addr, h);
+                    }
+                    None => tracing::warn!(
+                        host = %t.addr,
+                        "host no emparejado: `inputlink pair {} <CÓDIGO>`",
+                        t.addr
+                    ),
                 }
             }
             let name = client_name();
             let conn = NoiseConnector::new(id, &name, known, None);
-            run::run_client(&cfg, targets, conn)
+            run::run_client(&cfg, addrs, conn)
         }
         Cmd::Pair { host, code } => pair(&cfg, &path, &host, &code),
         Cmd::Trust => show_trust(&cfg, &path),
+        Cmd::Discover { secs } => {
+            let found = inputlink::mdns::browse(Duration::from_secs(secs), |_| false)?;
+            if found.is_empty() {
+                println!("no se encontraron hosts (¿mdns = true en el host? ¿UDP 5353 abierto?)");
+            }
+            for f in found {
+                let fp = f.key.map_or_else(|| "-".into(), |k| fingerprint(&k));
+                println!("{:<24} {:<22} huella {fp}", f.name, f.addr);
+            }
+            Ok(())
+        }
         Cmd::Host {
             listen,
             dry_run,
@@ -182,6 +216,23 @@ fn real_main() -> Result<(), AnyError> {
                 tracing::warn!("no hay clientes emparejados: ejecutá `inputlink host --pair`");
             }
             let host_name = cfg.host.name.clone();
+            let _mdns = if cfg.host.mdns {
+                let port = config::resolve(&listen)
+                    .map(|a| a.port())
+                    .unwrap_or(config::DEFAULT_PORT);
+                match inputlink::mdns::announce(&host_name, port, &id.public) {
+                    Ok(a) => {
+                        tracing::info!(nombre = %host_name, "anunciado por mDNS");
+                        Some(a)
+                    }
+                    Err(e) => {
+                        tracing::warn!("mDNS no disponible: {e}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             run::run_host(
                 &cfg,
                 &listen,
