@@ -1,0 +1,13 @@
+[package]
+name = "inputlink-hotkeys"
+description = "InputLink hotkey parser and matcher"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+inputlink-core.workspace = true
+
+[lints]
+workspace = true

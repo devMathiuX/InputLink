@@ -1,0 +1,37 @@
+[package]
+name = "inputlink-platform"
+description = "InputLink OS backends: input capture and injection for Linux, Windows, macOS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+inputlink-core.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+evdev = "0.13"
+# Raw syscalls not covered by evdev: poll(2), fcntl(2), sched_setscheduler(2).
+libc = "0.2"
+
+[lints]
+workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Media",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = { version = "0.25", features = ["highsierra"] }
+# CFRunLoop, CFDictionary/CFNumber for IOHIDManager matching (same family as core-graphics).
+core-foundation = "0.10"

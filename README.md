@@ -1,0 +1,291 @@
+# InputLink
+
+Compartí el teclado y el mouse de una máquina (**cliente**) con otras
+(**hosts**) por la red local, con la menor latencia posible y pensado para
+**gaming**. Solo viaja entrada: no hay video, audio ni portapapeles.
+
+* Linux (X11 y Wayland), Windows 10/11 y macOS 11+. El mismo binario hace de
+  cliente y de host.
+* Movimiento **relativo y crudo** (sin aceleración, sensibilidad lineal
+  0,1–10 con residuo sub-píxel), rueda de alta resolución, botones 1–5 y
+  scancodes físicos.
+* UDP propio: el movimiento no se retransmite (siempre gana el dato más nuevo),
+  y teclas y botones van por un canal confiable y ordenado. Heartbeat: si se
+  corta, el host suelta todo en menos de 350 ms.
+* Cifrado y autenticación **Noise** (`XXpsk0_25519_ChaChaPoly_BLAKE2s`) con
+  emparejamiento por código. El overhead medido es de ~0,2 µs por paquete.
+* p50 extremo a extremo en loopback: **~6 µs** en modo busy-poll y ~150 µs en
+  modo normal (ver [Rendimiento](#rendimiento)).
+
+Diseño completo, formatos de paquete byte a byte y trade-offs en
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+
+> ⚠ **Usalo solo en equipos propios o con autorización.** El host muestra en
+> el log, de forma visible, cuándo lo están controlando.
+
+> ⚠ **Anti-cheat:** los anti-cheat a nivel kernel (Vanguard, Easy Anti-Cheat,
+> BattlEye, FACEIT, ...) pueden detectar la entrada inyectada (`SendInput`
+> marca los eventos con `LLMHF_INJECTED`, y uinput crea un dispositivo
+> virtual). Pueden bloquearla o **banear la cuenta**. InputLink no intenta
+> ocultarse. Antes de usarlo, revisá las reglas de cada juego.
+
+---
+
+## Instalación
+
+### Binarios
+
+Cada push genera artefactos en GitHub Actions para Linux (más un `.deb`),
+Windows y macOS. Para generar paquetes `.deb`, AppImage, `.msi` y `.app`
+firmada, ver [`packaging/README.md`](packaging/README.md).
+
+### Desde el código
+
+Necesitás Rust estable ≥ 1.88 y un compilador C del sistema (gcc/clang, MSVC
+o Xcode CLT), que usa el backend criptográfico `ring`.
+
+```sh
+git clone https://github.com/devMathiuX/InputLink && cd InputLink
+cargo build --release
+./target/release/inputlink --help
+```
+
+Sin compilador C: `cargo build --release --no-default-features` usa el
+ChaCha20 en Rust puro de `snow`. Es unas 6 veces más lento por paquete
+(~1,2 µs), pero sigue siendo despreciable frente a la red.
+
+---
+
+## Permisos por sistema operativo
+
+### Linux
+
+El cliente lee `/dev/input/event*` (evdev, con `EVIOCGRAB` para el grab
+exclusivo) y el host escribe en `/dev/uinput`. Funciona igual en X11, en
+Wayland y en la consola, porque trabaja por debajo del compositor.
+
+```sh
+sudo cp packaging/linux/70-inputlink.rules /etc/udev/rules.d/
+echo uinput | sudo tee /etc/modules-load.d/uinput.conf
+sudo modprobe uinput && sudo udevadm control --reload && sudo udevadm trigger
+sudo usermod -aG input "$USER"      # cerrar sesión y volver a entrar
+```
+
+**Seguridad:** cualquier miembro del grupo `input` puede leer todo lo que se
+teclea, contraseñas incluidas. Hacelo solo en máquinas propias.
+
+Prioridad tiempo real (opcional): para `SCHED_FIFO` hace falta
+`CAP_SYS_NICE` (`sudo setcap cap_sys_nice+ep $(which inputlink)`) o un límite
+`rtprio` en `/etc/security/limits.d/`. Sin eso, InputLink cae a `nice -10` o
+sigue con prioridad normal, y lo avisa en el log.
+
+### Windows
+
+No necesita instalar drivers ni ejecutarse como administrador:
+
+* El cliente usa Raw Input (`RIDEV_INPUTSINK`) para el movimiento crudo y los
+  hooks `WH_KEYBOARD_LL` / `WH_MOUSE_LL` para bloquear la entrada local.
+* El host usa `SendInput` con `KEYEVENTF_SCANCODE` y `MOUSEEVENTF_MOVE`
+  relativo.
+
+Si el juego del host corre **como administrador**, el host también tiene que
+correr como administrador: Windows (UIPI) bloquea la entrada inyectada hacia
+procesos de mayor integridad.
+
+### macOS
+
+Al primer arranque, macOS pide dos permisos. Habilitalos en **Ajustes del
+Sistema → Privacidad y seguridad**:
+
+| Permiso | Para qué |
+|---|---|
+| **Accesibilidad** | Capturar y bloquear la entrada (`CGEventTap`) e inyectarla (`CGEventPost`). Sin este permiso no arranca. |
+| **Monitoreo de entrada** | Leer el mouse crudo con `IOHIDManager`. Sin este permiso funciona igual, pero con los deltas acelerados del sistema. |
+
+El permiso se otorga a la app que ejecuta `inputlink`: Terminal, iTerm, etc.
+si lo corrés desde consola, o `InputLink.app` si usás el paquete. Después de
+habilitarlo, **reiniciá el programa**. Si recompilás un binario sin firmar,
+macOS puede invalidar el permiso: sacalo de la lista y agregalo de nuevo.
+
+---
+
+## Uso
+
+### 1. Emparejar (una sola vez)
+
+En el **host**:
+
+```sh
+inputlink host --pair
+```
+
+El host muestra un código del estilo `6HXV5-3TD3A-4AX5I-63APY-2M5GIE` y su
+huella, y deja abierta una ventana de emparejamiento de 5 minutos.
+
+En el **cliente**:
+
+```sh
+inputlink pair 192.168.1.50 6HXV5-3TD3A-4AX5I-63APY-2M5GIE
+```
+
+Compará la huella que imprime el cliente con la que muestra el host. A partir
+de ahí, cada lado guarda la clave del otro (*pinning*, como SSH). Un host
+rechaza a cualquier cliente que no haya emparejado, y un cliente rechaza a un
+host cuya clave cambió.
+
+Para ver tu huella y los equipos emparejados, usá `inputlink trust`. Para
+revocar un equipo, borrá su línea de `authorized_clients` (en el host) o de
+`known_hosts` (en el cliente), en el directorio de configuración. Para rotar
+el código: `inputlink host --pair --new-code`. Los clientes ya emparejados
+tienen que volver a emparejar.
+
+### 2. Usar
+
+```sh
+# en el host (queda escuchando en UDP 24850 y se anuncia por mDNS)
+inputlink host
+
+# en el cliente
+inputlink client -H 192.168.1.50        # o: -H mdns:pc-gamer, o [[client.hosts]] en la config
+inputlink discover                       # lista los hosts de la LAN
+```
+
+Con `Ctrl+Alt+Espacio` pasás el control al host, y con el mismo atajo volvés.
+Si no hay conexión durante más de 1 s, el control vuelve solo al equipo local.
+
+### Atajos por defecto
+
+Se procesan siempre en el cliente y nunca llegan al host. Se configuran en
+`[client.hotkeys]`.
+
+| Atajo | Acción |
+|---|---|
+| `Ctrl+Alt+Espacio` | Alternar local ↔ host |
+| `Ctrl+Alt+Shift+Esc` | **Pánico**: vuelve a local y libera el grab, el lock del cursor y todas las teclas en el host |
+| `Ctrl+Alt+M` | Modo relativo (juegos) ↔ absoluto (escritorio) |
+| `Ctrl+Alt+L` | Activar o desactivar el lock (confinar y ocultar) del cursor local |
+| `Ctrl+Alt+=` / `Ctrl+Alt+-` | Sensibilidad ± `sensitivity_step` (rango 0,1–10) |
+| `Ctrl+Alt+P` | Pausa: devuelve el control al equipo local sin cortar la sesión; el mismo atajo retoma el host |
+| `Ctrl+Alt+1..3` | Cambiar al host N de `[[client.hosts]]` |
+
+Sintaxis: modificadores `ctrl`, `shift`, `alt`, `meta` (`win`/`cmd`). Usá
+`lctrl`/`ralt`/... para un lado en particular (`altgr` = `ralt`). El
+disparador puede ser cualquier tecla o `mouse1`..`mouse5`. `inputlink keys`
+lista todos los nombres. El atajo se activa al soltarlo, así el sistema local
+nunca se queda con una tecla "pegada".
+
+### Configuración
+
+`inputlink example-config` imprime un ejemplo comentado (es el mismo que
+[`config.example.toml`](config.example.toml)). Ubicación por defecto:
+
+| SO | Archivo |
+|---|---|
+| Linux | `~/.config/inputlink/config.toml` |
+| macOS | `~/Library/Application Support/inputlink/config.toml` |
+| Windows | `%APPDATA%\inputlink\config.toml` |
+
+Las claves (`identity`, `pairing-code`, `authorized_clients`, `known_hosts`)
+se guardan en el mismo directorio, con permisos `0600` en Unix. Para cambiar
+el directorio, usá `[security] state_dir`.
+
+**Edge switching** (pasar al host empujando el mouse contra un borde) funciona
+en modo absoluto y se configura en `[client.screens]`. En Windows y macOS es
+exacto. En Linux, evdev no puede ver el cursor del compositor, así que la
+posición se estima con `local_screen`, o se usa el atajo (ver "Linux /
+Wayland" en Solución de problemas).
+
+---
+
+## Rendimiento
+
+```sh
+inputlink bench                # loopback, sin cifrar vs Noise
+inputlink bench --busy         # modo ultra low latency (busy-poll)
+cargo bench                    # microbenchmarks (codec, keymap, cifrado)
+```
+
+Mediciones en una VM Linux de 4 vCPU con mucho ruido. En hardware real los
+números de cola son mucho mejores:
+
+| Medición | Resultado |
+|---|---|
+| Codificar / decodificar un paquete de mouse | 8 ns / 12 ns |
+| Noise seal / open (ring) | 0,20 µs / 0,20 µs |
+| Extremo a extremo, 1 kHz, normal | p50 ~150 µs |
+| Extremo a extremo, busy-poll | p50 ~6 µs sin cifrar, ~7 µs con Noise |
+
+En reposo el uso de CPU es prácticamente nulo. Con
+`ultra_low_latency = true` se usa un núcleo al 100 % a cambio de no pagar el
+costo de despertar los hilos. Para Wi-Fi o mouse de 4–8 kHz se recomienda
+`coalesce_us = 1000`.
+
+---
+
+## Solución de problemas
+
+**Linux / Wayland**
+* `Permission denied` en `/dev/input` o `/dev/uinput`: aplicá la regla udev,
+  agregá tu usuario al grupo `input` y volvé a iniciar sesión (`id` tiene que
+  mostrar `input`).
+* No hay edge switching saliente en Wayland: Wayland no expone la posición
+  global del cursor. La alternativa correcta, el portal `InputCapture`
+  (libei), necesitaría dependencias fuera del alcance de este proyecto. Usá el
+  atajo, o configurá `local_screen` para la estimación aproximada.
+* El cursor del host no se mueve con `--dry-run`: es lo esperado, en ese modo
+  no se inyecta nada.
+
+**macOS**
+* "falta el permiso de Accesibilidad": ver [Permisos](#macos). Si ya estaba
+  habilitado, sacá la app de la lista, volvé a agregarla y reiniciá.
+* El mouse se siente acelerado: falta **Monitoreo de entrada** (el log dice
+  "sin deltas crudos").
+* El cursor local sigue visible: macOS solo deja ocultarlo de forma confiable
+  a la app que está en primer plano. El cursor queda congelado igual
+  (`CGAssociateMouseAndMouseCursorPosition(false)`).
+
+**Windows / antivirus**
+* Un programa que instala hooks de teclado e inyecta entrada se parece mucho a
+  un keylogger, así que Defender u otros antivirus pueden marcarlo. Firmá el
+  binario (ver `packaging/README.md`) o agregá una exclusión para
+  `inputlink.exe`.
+* El juego no recibe la entrada: si el juego corre como administrador, el host
+  también tiene que hacerlo.
+
+**Anti-cheat**
+* Si un juego con anti-cheat kernel-level ignora la entrada o te expulsa, es
+  porque detectó la inyección. No hay solución legítima: no lo uses en ese
+  juego.
+
+**Red**
+* `sin respuesta (host apagado, firewall o código de emparejamiento
+  incorrecto)`: abrí UDP 24850 (y UDP 5353 para mDNS) en el firewall del host.
+  También revisá el código.
+* `¡la clave del host cambió!`: si reinstalaste el host, borrá su línea en
+  `known_hosts` y volvé a emparejar. Si no lo reinstalaste, puede ser un ataque.
+
+**Siempre:** `Ctrl+Alt+Shift+Esc` libera todo. Si el proceso muere por un
+panic, SIGINT o SIGTERM (o al cerrar la consola en Windows), el grab y el lock
+se liberan, y el host suelta todas las teclas apenas detecta la desconexión.
+
+---
+
+## Desarrollo
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo bench
+```
+
+| Crate | Contenido |
+|---|---|
+| `core` | eventos, codec binario, tabla HID ↔ evdev ↔ scancode ↔ keycode macOS, estado de teclas, sensibilidad |
+| `net` | UDP, canal confiable, heartbeat, Noise, anti-replay, benchmark |
+| `hotkeys` | parser y matcher de atajos |
+| `platform` | captura e inyección por SO, emergencia, prioridad de hilos |
+| `app` | CLI, configuración, pipeline del cliente, host, mDNS, claves |
+
+No hay bandeja del sistema (tray): ver "Limitaciones" en
+`docs/ARCHITECTURE.md`.

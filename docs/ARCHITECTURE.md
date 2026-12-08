@@ -149,27 +149,50 @@ Raw Input `lLastX/Y`, IOHID en macOS) y el host los inyecta como relativos puros
 
 ### 3.7 Seguridad (Fase 7)
 
-Patrón **`Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s`** (crate `snow`).
+Patrón **`Noise_XXpsk0_25519_ChaChaPoly_BLAKE2s`** (crate `snow`).
 
-* Cada máquina tiene un par estático X25519 persistente.
-* El emparejamiento usa una **clave de emparejamiento de 128 bits** que el host
-  genera y muestra (`inputlink pair`, 26 caracteres base32 en grupos) y el
-  cliente tipea una vez. PSK = BLAKE2s("inputlink-psk-v1" ‖ código).
-* Tras el primer handshake exitoso, ambos fijan (pin) la clave estática del otro
-  (como `known_hosts` de SSH). Un host **descarta** todo paquete de datos que no
-  pertenezca a una sesión Noise completada con un cliente emparejado.
+* Cada máquina tiene un par estático X25519 persistente (`identity`).
+* El emparejamiento usa un **código de 128 bits** que el host genera y muestra
+  (`inputlink host --pair`, 26 caracteres base32 en grupos) y el cliente tipea
+  una vez (`inputlink pair <IP> <código>`). PSK = BLAKE2s("inputlink-psk-v1" ‖ código).
+* **`psk0` y no `psk3`** (cambio respecto del diseño inicial, encontrado al
+  implementar): con `psk3` el PSK recién se mezcla en el tercer mensaje, así que
+  el cliente aceptaría y *fijaría* la clave de un MITM que no conoce el código
+  antes de que nadie lo note. Con `psk0`:
+  - el host autentica HS1 con un hash + AEAD y lo descarta **sin hacer
+    Diffie-Hellman** si el código es incorrecto (anti-DoS barato, además de un
+    token bucket de 20 HS1/s);
+  - el cliente solo acepta un HS2 que prueba conocer el código.
+* **Pinning:** el cliente fija la clave del host por dirección (`known_hosts`,
+  como SSH); si cambia, rechaza con un error explícito. El host solo acepta
+  claves de `authorized_clients`, o claves nuevas **mientras la ventana de
+  emparejamiento está abierta** (`--pair`, 5 min por defecto), y las fija.
+  Revocar = borrar la línea. Rotar el código = `host --pair --new-code`.
+* **Prologue** = "inputlink/1" ‖ id de sesión: un handshake no se puede
+  reutilizar en otra sesión.
 * **Por qué no un PIN de 6 dígitos:** con un PSK de baja entropía, un atacante
-  activo que hace MITM obtiene un mensaje con el que puede probar el millón de
-  PINs offline en milisegundos. Un PIN corto seguro necesita un PAKE
-  (SPAKE2/CPace) — otra dependencia. Propuesta: código de 128 bits (seguro y sin
-  dependencias extra); si querés PIN corto, se agrega `spake2` justificado.
+  activo obtiene un mensaje con el que prueba el millón de PINs offline en
+  milisegundos. Un PIN corto seguro necesita un PAKE (SPAKE2/CPace), otra
+  dependencia. Si querés PIN corto, se agrega `spake2` justificado.
 * Transporte: `StatelessTransportState` de snow con **nonce explícito = número
   de paquete** (u64 en el header). Ese número sirve además de anti-replay
-  (ventana deslizante de 128 bits) y de orden del movimiento. El header no es
-  AD explícito, pero queda autenticado implícitamente: alterar el nonce o la
-  sesión hace fallar el tag.
-* Costo esperado: ChaCha20-Poly1305 sobre ~40 B ≈ 0,2–0,5 µs por paquete. Se mide
-  (`cargo bench -p inputlink-net`, cipher Null vs Noise).
+  (ventana deslizante de 128 bits) y de orden del movimiento. Cada sesión es un
+  handshake nuevo, con claves nuevas.
+* `--insecure` (cifrado nulo) queda solo para desarrollo, con un warning visible.
+
+**Overhead medido** (criterion, paquete de mouse de 37 B, VM de 4 vCPU):
+
+| cifrado | seal | open |
+|---|---|---|
+| Null | 13 ns | 14 ns |
+| Noise, backend Rust puro de snow | 1,17 µs | 1,24 µs |
+| Noise, `ring` (feature `fast-crypto`, por defecto) | 0,20 µs | 0,20 µs |
+
+`inputlink bench` (extremo a extremo, busy-poll): p50 5,4–6,0 µs sin cifrado vs
+6,7–7,3 µs con Noise, o sea **≈ +1,3 µs**. `fast-crypto` usa `ring` a través de
+la feature oficial de `snow` (`ring-accelerated`): es la única dependencia nueva
+y se justifica por el ×6. Necesita compilador C del target (MSVC/Xcode/gcc), por
+eso los `cargo check --target` cruzados desde Linux usan `--no-default-features`.
 
 ### 3.8 Robustez
 
@@ -239,15 +262,17 @@ confiables**.
 ### 4.5 Handshake
 
 ```
-cliente                                      host
-  HS1 [v,0x01,sid] → e                        ─►
-                                              ◄─ HS2 [v,0x02,sid] ← e, ee, s, es  + payload HostInfo
-  HS3 [v,0x03,sid] → s, se, psk + payload ClientInfo ─►
-  DATA...                                     ─►
+cliente                                         host
+  HS1 [v,0x01,sid] → psk, e  (+ tag de 16 B)     ─►   (sin el código: se descarta sin DH)
+                                                 ◄─   HS2 [v,0x02,sid] ← e, ee, s, es + HostInfo
+  HS3 [v,0x03,sid] → s, se + nombre del cliente  ─►   (se envía 2 veces)
+  DATA...                                        ─►
 ```
 
+Tamaños: HS1 4+32+16 = 52 B, HS2 4+32+48+(5+nombre)+16, HS3 4+48+(nombre)+16.
 `HostInfo` (payload cifrado de HS2): `screen_w: u16, screen_h: u16, name_len: u8, name[≤32]`.
-`ClientInfo` (HS3): `name_len: u8, name[≤32]`. HS1 se reintenta con backoff si no hay respuesta.
+Nombre del cliente (HS3): UTF-8 ≤ 32 B. HS1 se retransmite cada 200 ms; el host
+responde a un HS1 repetido con el mismo HS2 cacheado (no rompe el estado).
 
 ## 5. Mapeo de teclas
 
@@ -263,11 +288,17 @@ extendida) ↔ keycode virtual macOS`. Las búsquedas inversas son arrays
 
 ## 6. Limitaciones explícitas por plataforma
 
-* **Linux/Wayland, edge switching:** no existe API para leer la posición global
-  del cursor en Wayland sin el portal `InputCapture` (libei). Edge switching
-  saliente funciona en X11; en Wayland se usa el atajo. El regreso desde el host
-  sí funciona en todos lados (el cliente sigue un cursor virtual sobre la
-  pantalla del host).
+* **Edge switching saliente (local → host), solo en modo absoluto:**
+  Windows lee `GetCursorPos` + escritorio virtual; macOS `CGEventGetLocation` +
+  unión de pantallas activas (consultas limitadas a 1 por ms). Con histéresis:
+  tras volver, el cursor tiene que alejarse del borde antes de rearmarse.
+  **Linux:** evdev ve dispositivos, no el cursor del compositor, y Wayland no
+  expone la posición global sin el portal `InputCapture` (libei); leerla en X11
+  requeriría un crate extra (`x11rb`) fuera de la lista permitida. Alternativa
+  implementada: con `client.screens.local_screen` el cliente integra los deltas
+  crudos sobre un cursor estimado (aproximado, se resincroniza al empujar contra
+  el borde); sin eso, en Linux se usa el atajo. El regreso desde el host
+  funciona en todos lados (cursor virtual sobre la pantalla del host).
 * **macOS, raw input:** los deltas de `CGEventTap` vienen acelerados. Para raw de
   verdad se leen reportes HID con `IOHIDManager` (FFI manual a IOKit, sin crate
   extra); el event tap queda para suprimir y para el teclado.
@@ -275,6 +306,17 @@ extendida) ↔ keycode virtual macOS`. Las búsquedas inversas son arrays
   como el hook LL bloquea el movimiento, el cursor queda quieto y confinado con
   `ClipCursor`. Ocultarlo globalmente requiere `SetSystemCursor` (se restaura en
   el guard).
+* **Tray (bandeja del sistema), no implementado:** la crate habitual
+  (`tray-icon`) necesita GTK/libappindicator en Linux y el *main thread* con su
+  event loop en macOS (que en el cliente ya ocupa el run loop del `CGEventTap`),
+  y no se puede verificar desde el contenedor de desarrollo. El requisito
+  "mostrar que el equipo está siendo controlado" se cumple con el log del host
+  (`⚠ cliente conectado…` / `⚠ ESTE EQUIPO ESTÁ SIENDO CONTROLADO
+  REMOTAMENTE`). Alternativa propuesta: un crate `tray` separado que lea el
+  estado por IPC local, para no tocar los hilos de captura.
+* **mDNS:** anuncia `_inputlink._udp.local.` con la clave pública en el TXT
+  (`pk`). La clave de mDNS no se confía: solo sirve para reconocer un host ya
+  emparejado que cambió de IP; el handshake la verifica contra el pin.
 * **Anti-cheat kernel-level** (Vanguard, EAC, BattlEye, FACEIT) puede detectar
   entrada inyectada (`LLMHF_INJECTED`, dispositivos uinput virtuales) y bloquearla
   o banear. No hay forma "legítima" de evitarlo y este proyecto no lo intenta.

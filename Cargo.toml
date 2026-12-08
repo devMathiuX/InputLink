@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/net", "crates/hotkeys", "crates/platform", "crates/app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/devMathiuX/inputlink"
+
+[workspace.dependencies]
+inputlink-core = { path = "crates/core" }
+inputlink-net = { path = "crates/net", default-features = false }
+inputlink-hotkeys = { path = "crates/hotkeys" }
+inputlink-platform = { path = "crates/platform" }
+crossbeam-channel = "0.5"
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+tracing = "0.1"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+undocumented_unsafe_blocks = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = false
+strip = "symbols"
+
+# Opt-in: `cargo build --profile release-abort` (panic=abort: smaller, but Drop
+# guards do not run on panic; the panic hook still releases grab/lock).
+[profile.release-abort]
+inherits = "release"
+panic = "abort"
+
+[profile.bench]
+inherits = "release"
+debug = true
+strip = "none"
