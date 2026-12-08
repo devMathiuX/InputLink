@@ -162,6 +162,12 @@ impl ClientSession {
         self.t.coalesce_us = us;
     }
 
+    /// Reliable events queued but not yet sent once.
+    #[inline]
+    pub fn has_unsent_reliable(&self) -> bool {
+        self.rel_dirty
+    }
+
     /// Events waiting for ACK.
     pub fn unacked(&self) -> usize {
         self.qlen

@@ -1,0 +1,55 @@
+# InputLink — configuración de ejemplo.
+# Ubicación por defecto:
+#   Linux:   ~/.config/inputlink/config.toml
+#   macOS:   ~/Library/Application Support/inputlink/config.toml
+#   Windows: %APPDATA%\inputlink\config.toml
+
+[general]
+log_level = "info"          # error | warn | info | debug | trace (RUST_LOG tiene prioridad)
+realtime_priority = true     # SCHED_FIFO / TIME_CRITICAL si hay permisos
+ultra_low_latency = false    # busy-poll: menor latencia, un núcleo al 100 %
+
+# ---------------------------------------------------------------- HOST ---
+[host]
+listen = "0.0.0.0:24850"
+name = "pc-gamer"
+# screen = [2560, 1440]      # solo para modo absoluto (Linux no puede detectarla)
+timeout_ms = 350             # sin paquetes del cliente => suelta todas las teclas
+mdns = true                  # anunciarse en la LAN
+
+# -------------------------------------------------------------- CLIENTE ---
+[client]
+default_mode = "relative"    # relative (juegos) | absolute (escritorio)
+sensitivity = 1.0            # multiplicador lineal, sin aceleración
+sensitivity_step = 0.1
+coalesce_us = 0              # 0 = cada evento; 1000 recomendado en Wi-Fi
+lock_cursor = true           # confina y oculta el cursor local mientras controla
+devices = []                 # Linux: rutas explícitas (/dev/input/by-id/...); vacío = auto
+
+[[client.hosts]]
+name = "pc-gamer"
+address = "192.168.1.50:24850"
+
+[[client.hosts]]
+name = "notebook"
+address = "mdns:notebook"    # resolver por mDNS
+
+[client.hotkeys]
+toggle = "ctrl+alt+space"
+panic = "ctrl+alt+shift+escape"  # siempre libera grab, lock y cursor
+toggle_mode = "ctrl+alt+m"
+toggle_lock = "ctrl+alt+l"
+sensitivity_up = "ctrl+alt+equal"
+sensitivity_down = "ctrl+alt+minus"
+pause = "ctrl+alt+p"
+hosts = ["ctrl+alt+1", "ctrl+alt+2", "ctrl+alt+3"]
+
+[client.screens]
+edge_switch = true           # solo en modo absoluto
+host_edge = "right"          # el host está a la derecha de esta pantalla
+edge_margin = 1
+# local_screen = [1920, 1080]  # Linux/Wayland: tamaño de la pantalla local
+
+# ------------------------------------------------------------ SEGURIDAD ---
+[security]
+# state_dir = "/ruta/a/claves"   # por defecto, junto a este archivo

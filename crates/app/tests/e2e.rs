@@ -1,0 +1,267 @@
+//! Full stack without OS input APIs: Pipeline (capture thread logic) →
+//! ClientLink (UDP) → run_host → HostSide → RecordingInjector.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::net::UdpSocket;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use inputlink::client::Pipeline;
+use inputlink::config::ClientCfg;
+use inputlink::host::HostSide;
+use inputlink_core::{InputEvent, KeyCode, MouseButton, keymap};
+use inputlink_net::link::HostStatus;
+use inputlink_net::{
+    ClientLink, ClientOptions, HostOptions, NullAcceptor, NullConnector, run_host,
+};
+use inputlink_platform::synthetic::{Injected, RecordingInjector};
+use inputlink_platform::{CaptureControl, CaptureHandler, Verdict};
+
+fn k(n: &str) -> KeyCode {
+    keymap::from_name(n).unwrap()
+}
+fn key(n: &str, down: bool) -> InputEvent {
+    InputEvent::Key { code: k(n), down }
+}
+fn chord(p: &mut Pipeline, keys: &[&str]) {
+    for n in keys {
+        p.on_event(key(n, true));
+    }
+    for n in keys.iter().rev() {
+        p.on_event(key(n, false));
+    }
+}
+
+fn wait_for(mut f: impl FnMut() -> bool) -> bool {
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(3) {
+        if f() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+struct Rig {
+    rec: RecordingInjector,
+    stop: Arc<AtomicBool>,
+    host: Option<std::thread::JoinHandle<()>>,
+    link: Option<ClientLink>,
+    ctl: Arc<CaptureControl>,
+    pipe: Pipeline,
+}
+
+fn rig(cfg: ClientCfg) -> Rig {
+    let rec = RecordingInjector::default();
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let host = {
+        let stop = Arc::clone(&stop);
+        let rec = rec.clone();
+        std::thread::spawn(move || {
+            let mut side = HostSide::new(rec);
+            let st = HostStatus::default();
+            run_host(
+                &sock,
+                &mut NullAcceptor,
+                HostOptions::default(),
+                &mut side,
+                &stop,
+                &st,
+            )
+            .unwrap();
+        })
+    };
+    let link = ClientLink::start(
+        UdpSocket::bind("127.0.0.1:0").unwrap(),
+        vec![addr],
+        NullConnector,
+        ClientOptions::default(),
+        None,
+    )
+    .unwrap();
+    let st = Arc::clone(link.status());
+    assert!(wait_for(|| st.is_up()));
+    let ctl = Arc::new(CaptureControl::default());
+    let pipe = Pipeline::new(&cfg, Arc::clone(&ctl), link.sender(), st).unwrap();
+    Rig {
+        rec,
+        stop,
+        host: Some(host),
+        link: Some(link),
+        ctl,
+        pipe,
+    }
+}
+
+impl Rig {
+    fn stop_host(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.host.take() {
+            h.join().unwrap();
+        }
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.stop_host();
+        if let Some(l) = self.link.take() {
+            l.shutdown();
+        }
+    }
+}
+
+fn events(rec: &RecordingInjector) -> Vec<InputEvent> {
+    rec.take()
+        .into_iter()
+        .filter_map(|i| match i {
+            Injected::Event(e) => Some(e),
+            Injected::Abs(..) => None,
+        })
+        .collect()
+}
+
+#[test]
+fn toggle_type_move_and_return() {
+    let mut r = rig(ClientCfg::default());
+    let p = &mut r.pipe;
+    // Local: nothing is forwarded, events pass.
+    assert_eq!(p.on_event(key("a", true)), Verdict::Pass);
+    assert_eq!(p.on_event(key("a", false)), Verdict::Pass);
+
+    // ctrl+alt+space → remote once all keys are released.
+    p.on_event(key("lctrl", true));
+    p.on_event(key("lalt", true));
+    assert_eq!(p.on_event(key("space", true)), Verdict::Block);
+    assert!(p.state().pending_remote, "waits for release");
+    assert!(!r.ctl.grab());
+    p.on_event(key("space", false));
+    p.on_event(key("lalt", false));
+    p.on_event(key("lctrl", false));
+    assert!(p.state().remote);
+    assert!(r.ctl.grab(), "grab after release");
+
+    assert_eq!(p.on_event(key("w", true)), Verdict::Block);
+    p.on_event(InputEvent::MouseMove { dx: 10, dy: -3 });
+    p.on_event(InputEvent::Button {
+        button: MouseButton::Back,
+        down: true,
+    });
+    p.on_event(InputEvent::Wheel { v: 120, h: 0 });
+
+    let want = vec![
+        InputEvent::Key {
+            code: k("w"),
+            down: true,
+        },
+        InputEvent::MouseMove { dx: 10, dy: -3 },
+        InputEvent::Button {
+            button: MouseButton::Back,
+            down: true,
+        },
+        InputEvent::Wheel { v: 120, h: 0 },
+    ];
+    let rec = r.rec.clone();
+    let mut got = Vec::new();
+    assert!(wait_for(|| {
+        got.extend(events(&rec));
+        got.len() >= want.len()
+    }));
+    assert_eq!(got, want);
+
+    // Toggle back while W and Back are held: host must release them.
+    let p = &mut r.pipe;
+    chord(p, &["lctrl", "lalt", "space"]);
+    assert!(!p.state().remote);
+    assert!(!r.ctl.grab());
+    let mut got = Vec::new();
+    assert!(wait_for(|| {
+        got.extend(events(&rec));
+        got.contains(&InputEvent::Key {
+            code: k("w"),
+            down: false,
+        }) && got.contains(&InputEvent::Button {
+            button: MouseButton::Back,
+            down: false,
+        })
+    }));
+    // The chord's modifiers went to the host while remote; they are released
+    // too; the trigger (space) never reached it.
+    assert!(
+        !got.iter()
+            .any(|e| matches!(e, InputEvent::Key { code, .. } if *code == k("space")))
+    );
+}
+
+#[test]
+fn sensitivity_scales_with_subpixel_carry() {
+    let cfg = ClientCfg {
+        sensitivity: 0.5,
+        ..ClientCfg::default()
+    };
+    let mut r = rig(cfg);
+    let p = &mut r.pipe;
+    chord(p, &["lctrl", "lalt", "space"]);
+    assert!(p.state().remote);
+    for _ in 0..11 {
+        p.on_event(InputEvent::MouseMove { dx: 1, dy: 0 });
+    }
+    chord(p, &["lctrl", "lalt", "equal"]); // 0.6
+    assert!((p.sensitivity() - 0.6).abs() < 1e-9);
+    let rec = r.rec.clone();
+    let mut total = 0;
+    assert!(wait_for(|| {
+        for e in events(&rec) {
+            if let InputEvent::MouseMove { dx, .. } = e {
+                total += dx;
+            }
+        }
+        total == 5
+    }));
+}
+
+#[test]
+fn panic_always_releases() {
+    let mut r = rig(ClientCfg::default());
+    let p = &mut r.pipe;
+    chord(p, &["lctrl", "lalt", "space"]);
+    assert!(r.ctl.grab());
+    p.on_event(key("a", true));
+    p.on_event(key("lctrl", true));
+    p.on_event(key("lalt", true));
+    p.on_event(key("lshift", true));
+    assert_eq!(p.on_event(key("escape", true)), Verdict::Block);
+    assert!(!p.state().remote);
+    assert!(!r.ctl.grab());
+    assert!(!r.ctl.lock_cursor());
+    let rec = r.rec.clone();
+    let mut got = Vec::new();
+    assert!(wait_for(|| {
+        got.extend(events(&rec));
+        got.contains(&InputEvent::Key {
+            code: k("a"),
+            down: false,
+        })
+    }));
+}
+
+#[test]
+fn link_loss_returns_control_locally() {
+    let mut r = rig(ClientCfg::default());
+    chord(&mut r.pipe, &["lctrl", "lalt", "space"]);
+    assert!(r.pipe.state().remote);
+    r.stop_host();
+    let t0 = Instant::now();
+    while r.pipe.state().remote && t0.elapsed() < Duration::from_secs(5) {
+        r.pipe.on_idle();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!r.pipe.state().remote, "must go local after link loss");
+    assert!(!r.ctl.grab());
+    assert!(t0.elapsed() < Duration::from_secs(3));
+}

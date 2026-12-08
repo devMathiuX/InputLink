@@ -1,0 +1,29 @@
+[package]
+name = "inputlink"
+description = "Low-latency keyboard/mouse sharing over LAN, built for gaming"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "inputlink"
+path = "src/main.rs"
+
+[dependencies]
+inputlink-core.workspace = true
+inputlink-net.workspace = true
+inputlink-hotkeys.workspace = true
+inputlink-platform.workspace = true
+crossbeam-channel.workspace = true
+tracing.workspace = true
+clap = { version = "4.6", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+toml = "1.2"
+# Log formatting + RUST_LOG filtering for `tracing` (off the hot path).
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# SIGINT/SIGTERM/SIGHUP on Unix and SetConsoleCtrlHandler on Windows.
+ctrlc = { version = "3.5", features = ["termination"] }
+
+[lints]
+workspace = true

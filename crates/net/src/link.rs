@@ -172,9 +172,14 @@ pub struct LinkStatus {
 }
 
 impl LinkStatus {
-    /// Connected right now?
+    /// Session established (handshake done)?
     pub fn is_connected(&self) -> bool {
         self.state.load(Ordering::Acquire) == state::CONNECTED
+    }
+
+    /// Session established **and** the host answered at least once.
+    pub fn is_up(&self) -> bool {
+        self.is_connected() && self.alive.load(Ordering::Acquire)
     }
 }
 
@@ -512,12 +517,21 @@ impl<C: Connector> TxThread<'_, C> {
             let now = now_us();
             let mut end = None;
             if let Some(cmd) = first {
-                end = self.apply(&mut session, cmd, now);
+                end = self.apply_ordered(&mut session, cmd, now, cipher, &mut scratch, &mut out);
                 // Drain whatever queued up meanwhile: natural batching under load.
                 let mut budget = 256;
                 while end.is_none() && budget > 0 {
                     match self.rx.try_recv() {
-                        Ok(c) => end = self.apply(&mut session, c, now),
+                        Ok(c) => {
+                            end = self.apply_ordered(
+                                &mut session,
+                                c,
+                                now,
+                                cipher,
+                                &mut scratch,
+                                &mut out,
+                            );
+                        }
                         Err(_) => break,
                     }
                     budget -= 1;
@@ -543,6 +557,27 @@ impl<C: Connector> TxThread<'_, C> {
                 return SessionEnd::Timeout;
             }
         }
+    }
+
+    /// Keep causal order between reliable events and motion: the host applies
+    /// motion before reliable events *within* a packet, so motion that comes
+    /// after an unsent click must go in the next packet.
+    #[inline]
+    fn apply_ordered(
+        &mut self,
+        session: &mut ClientSession,
+        cmd: TxCmd,
+        now: u64,
+        cipher: &dyn PacketCipher,
+        scratch: &mut [u8; MAX_PAYLOAD],
+        out: &mut [u8; MAX_PACKET],
+    ) -> Option<SessionEnd> {
+        if matches!(cmd, TxCmd::Motion(..) | TxCmd::Wheel(..) | TxCmd::Abs(..))
+            && session.has_unsent_reliable()
+        {
+            flush(self.sock, cipher, session, now, scratch, out);
+        }
+        self.apply(session, cmd, now)
     }
 
     #[inline]
