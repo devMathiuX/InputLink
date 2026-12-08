@@ -10,6 +10,11 @@ license.workspace = true
 name = "inputlink"
 path = "src/main.rs"
 
+[features]
+default = ["fast-crypto"]
+# Faster ChaCha20-Poly1305 via ring (see crates/net/Cargo.toml).
+fast-crypto = ["inputlink-net/fast-crypto"]
+
 [dependencies]
 inputlink-core.workspace = true
 inputlink-net.workspace = true

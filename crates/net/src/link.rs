@@ -37,6 +37,8 @@ pub enum NetError {
     Replay,
     /// Packet is not a DATA packet.
     NotData,
+    /// Handshake failed (timeout, wrong code, key mismatch, unpaired).
+    Handshake(String),
 }
 
 impl core::fmt::Display for NetError {
@@ -47,6 +49,7 @@ impl core::fmt::Display for NetError {
             Self::Crypto(e) => write!(f, "crypto: {e}"),
             Self::Replay => f.write_str("replayed packet"),
             Self::NotData => f.write_str("not a data packet"),
+            Self::Handshake(m) => write!(f, "handshake: {m}"),
         }
     }
 }
@@ -169,6 +172,8 @@ pub struct LinkStatus {
     pub queue_overflow: AtomicU64,
     /// Input dropped while not connected.
     pub dropped_offline: AtomicU64,
+    /// Last connection error (for the UI/log; not on the hot path).
+    pub last_error: std::sync::Mutex<Option<String>>,
 }
 
 impl LinkStatus {
@@ -402,7 +407,10 @@ impl<C: Connector> TxThread<'_, C> {
                 });
             let conn = match connected {
                 Ok(c) => c,
-                Err(_) => {
+                Err(e) => {
+                    if let Ok(mut g) = self.status.last_error.lock() {
+                        *g = Some(e.to_string());
+                    }
                     self.status.state.store(state::BACKOFF, Ordering::Release);
                     match self.wait_offline(backoff) {
                         Some(SessionEnd::Shutdown) => return,
@@ -619,12 +627,12 @@ fn flush(
     out: &mut [u8; MAX_PACKET],
 ) {
     while let Some((h, p)) = session.poll(now) {
-        if let Ok(n) = seal_packet(cipher, &h, &p, scratch, out) {
-            if let Some(pkt) = out.get(..n) {
-                // A failed send is equivalent to a lost packet: the protocol
-                // recovers (cumulative motion, redundant reliable events).
-                let _ = socket.send(pkt);
-            }
+        if let Ok(n) = seal_packet(cipher, &h, &p, scratch, out)
+            && let Some(pkt) = out.get(..n)
+        {
+            // A failed send is equivalent to a lost packet: the protocol
+            // recovers (cumulative motion, redundant reliable events).
+            let _ = socket.send(pkt);
         }
     }
 }
@@ -904,10 +912,9 @@ impl<H: HostHandler, A: Acceptor> HostLoop<'_, H, A> {
         if let Some(a) = self.active.as_mut() {
             while let Some((h, p)) = a.session.poll() {
                 if let Ok(n) = seal_packet(&*a.cipher, &h, &p, &mut self.scratch_tx, &mut self.out)
+                    && let Some(pkt) = self.out.get(..n)
                 {
-                    if let Some(pkt) = self.out.get(..n) {
-                        let _ = self.sock.send_to(pkt, a.peer);
-                    }
+                    let _ = self.sock.send_to(pkt, a.peer);
                 }
             }
         }

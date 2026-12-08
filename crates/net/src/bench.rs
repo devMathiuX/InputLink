@@ -246,7 +246,7 @@ pub fn run_e2e<C: Connector, A: Acceptor + 'static>(
             break;
         }
         if p.key_every != 0 && i % p.key_every == p.key_every / 2 {
-            let ev = if key_idx % 2 == 0 {
+            let ev = if key_idx.is_multiple_of(2) {
                 ReliableEvent::KeyDown(key)
             } else {
                 ReliableEvent::KeyUp(key)

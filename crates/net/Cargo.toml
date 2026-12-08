@@ -9,6 +9,15 @@ license.workspace = true
 [dependencies]
 inputlink-core.workspace = true
 crossbeam-channel.workspace = true
+# Noise Protocol Framework (named in the spec).
+snow = "0.10.3"
+
+[features]
+default = ["fast-crypto"]
+# snow's ring backend: ChaCha20-Poly1305 ~6x faster per packet (~0.2 µs vs
+# ~1.2 µs measured). Needs a C toolchain for the target (MSVC / Xcode / gcc),
+# so cross-`check` from Linux uses --no-default-features.
+fast-crypto = ["snow/ring-accelerated"]
 
 [dev-dependencies]
 criterion.workspace = true

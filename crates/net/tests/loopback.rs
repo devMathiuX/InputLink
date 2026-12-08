@@ -91,18 +91,18 @@ fn spawn_proxy(host: SocketAddr, drop_every: u64, swap_every: u64) -> SocketAddr
                     let pkt = buf[..n].to_vec();
                     if from == host {
                         n_down += 1;
-                        if n_down % drop_every != 0 {
-                            if let Some(c) = client {
-                                let _ = sock.send_to(&pkt, c);
-                            }
+                        if !n_down.is_multiple_of(drop_every)
+                            && let Some(c) = client
+                        {
+                            let _ = sock.send_to(&pkt, c);
                         }
                     } else {
                         client = Some(from);
                         n_up += 1;
-                        if n_up % drop_every == 0 {
+                        if n_up.is_multiple_of(drop_every) {
                             continue;
                         }
-                        if n_up % swap_every == 0 && held.is_none() {
+                        if n_up.is_multiple_of(swap_every) && held.is_none() {
                             held = Some(pkt);
                             continue;
                         }

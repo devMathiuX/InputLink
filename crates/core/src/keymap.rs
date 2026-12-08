@@ -280,12 +280,12 @@ const fn build(rows: &[KeyRow]) -> Tables {
         {
             t.evdev[r.evdev as usize] = idx;
         }
-        if r.flags & F_WIN_ALIAS == 0 && r.win != 0 {
-            if let Some(w) = win_index(r.win) {
-                if t.win[w] == NONE_IDX {
-                    t.win[w] = idx;
-                }
-            }
+        if r.flags & F_WIN_ALIAS == 0
+            && r.win != 0
+            && let Some(w) = win_index(r.win)
+            && t.win[w] == NONE_IDX
+        {
+            t.win[w] = idx;
         }
         if r.flags & F_MAC_ALIAS == 0
             && r.mac != MAC_NONE

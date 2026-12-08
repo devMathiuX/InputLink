@@ -342,10 +342,10 @@ impl ClientSession {
             session: self.session,
             packet_no: self.packet_no,
         };
-        if let Some(q) = self.queue.get(..self.qlen.min(MAX_RELIABLE)) {
-            if !q.is_empty() {
-                p.reliable = Some((self.first_seq, q));
-            }
+        if let Some(q) = self.queue.get(..self.qlen.min(MAX_RELIABLE))
+            && !q.is_empty()
+        {
+            p.reliable = Some((self.first_seq, q));
         }
         Some((h, p))
     }
@@ -465,15 +465,15 @@ impl HostSession {
                 self.stats.stale_motion += 1;
             }
         }
-        if let Some(c) = p.wheel {
-            if packet_no > self.last_wheel_pkt {
-                let v = c.0.wrapping_sub(self.cum_wheel.0);
-                let h = c.1.wrapping_sub(self.cum_wheel.1);
-                self.cum_wheel = c;
-                self.last_wheel_pkt = packet_no;
-                if v != 0 || h != 0 {
-                    sink.wheel(v, h);
-                }
+        if let Some(c) = p.wheel
+            && packet_no > self.last_wheel_pkt
+        {
+            let v = c.0.wrapping_sub(self.cum_wheel.0);
+            let h = c.1.wrapping_sub(self.cum_wheel.1);
+            self.cum_wheel = c;
+            self.last_wheel_pkt = packet_no;
+            if v != 0 || h != 0 {
+                sink.wheel(v, h);
             }
         }
         if let Some(run) = p.reliable {

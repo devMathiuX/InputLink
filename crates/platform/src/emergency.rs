@@ -7,10 +7,10 @@ static RELEASERS: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
 
 /// Register a release function (called at most a few times per process).
 pub fn register(f: fn()) {
-    if let Ok(mut v) = RELEASERS.lock() {
-        if !v.contains(&f) {
-            v.push(f);
-        }
+    if let Ok(mut v) = RELEASERS.lock()
+        && !v.contains(&f)
+    {
+        v.push(f);
     }
 }
 

@@ -27,6 +27,11 @@ impl HandshakeIo<'_> {
         Ok(())
     }
 
+    /// Address of the host being contacted.
+    pub fn peer(&self) -> Result<SocketAddr, NetError> {
+        Ok(self.sock.peer_addr()?)
+    }
+
     /// Wait for the next handshake packet until `deadline`.
     pub fn recv(&self, deadline: Instant) -> Option<Vec<u8>> {
         let left = deadline.saturating_duration_since(Instant::now());

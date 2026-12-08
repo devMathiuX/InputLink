@@ -1,13 +1,20 @@
 //! `inputlink` binary.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use inputlink::config::{self, Config};
 use inputlink::run::{self, AnyError, HostBackend};
-use inputlink_net::bench::{E2eParams, run_e2e};
-use inputlink_net::{ClientOptions, NullAcceptor, NullConnector};
+use inputlink::trust;
+use inputlink_core::codec::HostInfo;
+use inputlink_net::bench::{E2eParams, E2eReport, run_e2e};
+use inputlink_net::noise::{HostKey, connect_once, fingerprint};
+use inputlink_net::{
+    ClientOptions, Identity, NoiseAcceptor, NoiseConnector, NullAcceptor, NullConnector,
+    PairingCode,
+};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -49,7 +56,27 @@ enum Cmd {
         /// Sin cifrado ni autenticación (solo desarrollo, red de confianza).
         #[arg(long)]
         insecure: bool,
+        /// Abrir una ventana de emparejamiento: muestra el código y acepta
+        /// clientes nuevos que lo conozcan durante `--pair-minutes`.
+        #[arg(long)]
+        pair: bool,
+        /// Duración de la ventana de emparejamiento.
+        #[arg(long, default_value_t = 5)]
+        pair_minutes: u64,
+        /// Generar un código nuevo (los clientes ya emparejados deben volver
+        /// a emparejar).
+        #[arg(long)]
+        new_code: bool,
     },
+    /// Emparejar este cliente con un host que está en `host --pair`.
+    Pair {
+        /// `IP[:PUERTO]` del host.
+        host: String,
+        /// Código que muestra el host (`XXXXX-XXXXX-XXXXX-XXXXX-XXXXXX`).
+        code: String,
+    },
+    /// Mostrar la huella de este equipo y los pares conocidos.
+    Trust,
     /// Medir latencia extremo a extremo en loopback (sin APIs de entrada).
     Bench {
         /// Eventos de movimiento.
@@ -96,16 +123,31 @@ fn real_main() -> Result<(), AnyError> {
     match cli.cmd {
         Cmd::Client { hosts, insecure } => {
             let targets = run::client_targets(&cfg, &hosts)?;
-            if !insecure {
-                return Err("el cifrado Noise llega en la Fase 7: por ahora usá --insecure".into());
+            if insecure {
+                tracing::warn!("--insecure: tráfico SIN cifrar ni autenticar");
+                return run::run_client(&cfg, targets, NullConnector);
             }
-            tracing::warn!("--insecure: tráfico SIN cifrar ni autenticar");
-            run::run_client(&cfg, targets, NullConnector)
+            let dir = trust::state_dir(&cfg, &path);
+            let id = trust::identity(&dir)?;
+            let known = trust::known_hosts(&dir)?;
+            for t in &targets {
+                if !known.contains_key(t) {
+                    tracing::warn!(host = %t, "host no emparejado: `inputlink pair {t} <CÓDIGO>`");
+                }
+            }
+            let name = client_name();
+            let conn = NoiseConnector::new(id, &name, known, None);
+            run::run_client(&cfg, targets, conn)
         }
+        Cmd::Pair { host, code } => pair(&cfg, &path, &host, &code),
+        Cmd::Trust => show_trust(&cfg, &path),
         Cmd::Host {
             listen,
             dry_run,
             insecure,
+            pair,
+            pair_minutes,
+            new_code,
         } => {
             let listen = listen.unwrap_or_else(|| cfg.host.listen.clone());
             let backend = if dry_run {
@@ -113,11 +155,54 @@ fn real_main() -> Result<(), AnyError> {
             } else {
                 HostBackend::Native
             };
-            if !insecure {
-                return Err("el cifrado Noise llega en la Fase 7: por ahora usá --insecure".into());
+            if insecure {
+                tracing::warn!("--insecure: cualquiera en la red puede inyectar entrada");
+                return run::run_host(&cfg, &listen, |_| NullAcceptor, backend);
             }
-            tracing::warn!("--insecure: cualquiera en la red puede inyectar entrada");
-            run::run_host(&cfg, &listen, NullAcceptor, backend)
+            let dir = trust::state_dir(&cfg, &path);
+            let id = trust::identity(&dir)?;
+            let code = trust::pairing_code(&dir, pair, new_code)?;
+            let authorized = trust::authorized_clients(&dir)?;
+            tracing::info!(
+                huella = %fingerprint(&id.public),
+                clientes = authorized.len(),
+                "Noise XXpsk0 activo"
+            );
+            if pair {
+                println!();
+                println!("  ┌──────────────────────────────────────────────────┐");
+                println!("  │  Código de emparejamiento:                       │");
+                println!("  │      {code}              │");
+                println!("  │  Huella del host: {:<31}│", fingerprint(&id.public));
+                println!("  │  Ventana abierta {pair_minutes:>3} min. En el cliente:         │");
+                println!("  │    inputlink pair <IP de este equipo> <código>   │");
+                println!("  └──────────────────────────────────────────────────┘");
+                println!();
+            } else if authorized.is_empty() {
+                tracing::warn!("no hay clientes emparejados: ejecutá `inputlink host --pair`");
+            }
+            let host_name = cfg.host.name.clone();
+            run::run_host(
+                &cfg,
+                &listen,
+                move |(w, h)| {
+                    let info = HostInfo::new(w, h, &host_name);
+                    let mut acc = NoiseAcceptor::new(id, &code, info, authorized);
+                    if pair {
+                        acc.open_pairing(
+                            Duration::from_secs(pair_minutes * 60),
+                            Box::new(move |k, n| {
+                                tracing::warn!(cliente = n, huella = %fingerprint(&k), "✔ cliente emparejado");
+                                if let Err(e) = trust::add_authorized_client(&dir, &k, n) {
+                                    tracing::error!("no se pudo guardar el cliente: {e}");
+                                }
+                            }),
+                        );
+                    }
+                    acc
+                },
+                backend,
+            )
         }
         Cmd::Bench {
             events,
@@ -141,12 +226,22 @@ fn real_main() -> Result<(), AnyError> {
             println!(
                 "InputLink bench: {events} eventos a {rate} Hz, coalesce={coalesce}µs, busy={busy}"
             );
-            let r = run_e2e(p, NullConnector, NullAcceptor, init)?;
-            println!("[sin cifrado] mouse : {}", r.motion);
-            println!("[sin cifrado] teclas: {}", r.keys);
+            let r = run_e2e(p, NullConnector, NullAcceptor, init.clone())?;
+            print_report("sin cifrado", &r);
+            let code = PairingCode::generate()?;
+            let conn = NoiseConnector::any_host(Identity::generate()?, "bench", code.psk());
+            let mut acc = NoiseAcceptor::new(
+                Identity::generate()?,
+                &code,
+                HostInfo::new(1920, 1080, "bench"),
+                Default::default(),
+            );
+            acc.open_pairing(Duration::from_secs(3600), Box::new(|_, _| {}));
+            let rn = run_e2e(p, conn, acc, init)?;
+            print_report("Noise", &rn);
             println!(
-                "paquetes={} fusionados={} srtt={}µs",
-                r.packets, r.merged, r.srtt_us
+                "overhead del cifrado (p50): {:+.1} µs",
+                (rn.motion.p50 as f64 - r.motion.p50 as f64) / 1000.0
             );
             Ok(())
         }
@@ -163,6 +258,105 @@ fn real_main() -> Result<(), AnyError> {
             Ok(())
         }
     }
+}
+
+fn print_report(label: &str, r: &E2eReport) {
+    println!("[{label}] mouse : {}", r.motion);
+    println!("[{label}] teclas: {}", r.keys);
+    println!(
+        "[{label}] paquetes={} fusionados={} srtt={}µs",
+        r.packets, r.merged, r.srtt_us
+    );
+}
+
+fn client_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|s| s.trim().to_owned())
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "cliente".into())
+}
+
+fn pair(cfg: &Config, path: &Path, host: &str, code: &str) -> Result<(), AnyError> {
+    let addr = config::resolve(host).map_err(|e| format!("{host}: {e}"))?;
+    let code = PairingCode::parse(code)
+        .ok_or("código inválido: son 26 caracteres A-Z/2-7 (los guiones son opcionales)")?;
+    let dir = trust::state_dir(cfg, path);
+    let id = trust::identity(&dir)?;
+    let mut hosts = std::collections::HashMap::new();
+    hosts.insert(
+        addr,
+        HostKey {
+            psk: code.psk(),
+            pinned: None,
+        },
+    );
+    let pinned = Arc::new(std::sync::Mutex::new(None));
+    let p2 = Arc::clone(&pinned);
+    let mut conn = NoiseConnector::new(
+        id,
+        &client_name(),
+        hosts,
+        Some(Box::new(move |_, k| {
+            if let Ok(mut g) = p2.lock() {
+                *g = Some(k);
+            }
+        })),
+    );
+    let c = connect_once(&mut conn, addr, Duration::from_secs(5))?;
+    let host_key = pinned
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .ok_or("el host no presentó su clave")?;
+    trust::save_known_host(
+        &dir,
+        addr,
+        &HostKey {
+            psk: code.psk(),
+            pinned: Some(host_key),
+        },
+    )?;
+    let name = c.host.map(|h| h.name().to_owned()).unwrap_or_default();
+    println!("✔ emparejado con {name} ({addr})");
+    println!(
+        "  huella del host: {} (compará con la que muestra el host)",
+        fingerprint(&host_key)
+    );
+    println!(
+        "  Nota: si el host no tenía la ventana abierta (`host --pair`), te va a rechazar al conectar."
+    );
+    Ok(())
+}
+
+fn show_trust(cfg: &Config, path: &Path) -> Result<(), AnyError> {
+    let dir = trust::state_dir(cfg, path);
+    let id = trust::identity(&dir)?;
+    println!("directorio: {}", dir.display());
+    println!("huella de este equipo: {}", fingerprint(&id.public));
+    let clients = trust::authorized_clients(&dir)?;
+    if !clients.is_empty() {
+        println!("clientes autorizados (host):");
+        for (k, n) in clients {
+            println!("  {}  {n}", fingerprint(&k));
+        }
+    }
+    let hosts = trust::known_hosts(&dir)?;
+    if !hosts.is_empty() {
+        println!("hosts emparejados (cliente):");
+        for (a, k) in hosts {
+            let f = k
+                .pinned
+                .map_or_else(|| "(sin fijar)".into(), |p| fingerprint(&p));
+            println!("  {a}  {f}");
+        }
+    }
+    Ok(())
 }
 
 #[allow(dead_code)]

@@ -312,10 +312,10 @@ impl<A: Copy> Matcher<A> {
         };
         if !down {
             let swallowed = self.take_swallow(trigger);
-            if let Trigger::Key(k) = trigger {
-                if k.is_modifier() {
-                    self.mods &= !(1 << (k.0 - 0xE0));
-                }
+            if let Trigger::Key(k) = trigger
+                && k.is_modifier()
+            {
+                self.mods &= !(1 << (k.0 - 0xE0));
             }
             return if swallowed {
                 Match::Swallow
@@ -323,10 +323,10 @@ impl<A: Copy> Matcher<A> {
                 Match::None
             };
         }
-        if let Trigger::Key(k) = trigger {
-            if k.is_modifier() {
-                self.mods |= 1 << (k.0 - 0xE0);
-            }
+        if let Trigger::Key(k) = trigger
+            && k.is_modifier()
+        {
+            self.mods |= 1 << (k.0 - 0xE0);
         }
         let held = self.mods;
         let fired = self

@@ -1,3 +1,5 @@
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use criterion::{Criterion, criterion_group, criterion_main};
 use inputlink_core::codec::{Header, MAX_PACKET, MAX_PAYLOAD, PayloadOut, kind};
 use inputlink_net::crypto::{NullCipher, PacketCipher};
@@ -47,6 +49,8 @@ fn bench_cipher(c: &mut Criterion, name: &str, tx: &dyn PacketCipher, rx: &dyn P
 
 fn benches(c: &mut Criterion) {
     bench_cipher(c, "null", &NullCipher, &NullCipher);
+    let (client, host) = inputlink_net::noise::cipher_pair().expect("handshake");
+    bench_cipher(c, "noise", &client, &host);
 }
 
 criterion_group!(packet, benches);

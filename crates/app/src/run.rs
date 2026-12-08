@@ -151,10 +151,11 @@ pub enum HostBackend {
 }
 
 /// Run the host until Ctrl+C.
+/// `make_acceptor` receives the injector's screen size (for `HostInfo`).
 pub fn run_host<A: Acceptor + 'static>(
     cfg: &Config,
     listen: &str,
-    mut acceptor: A,
+    make_acceptor: impl FnOnce((u16, u16)) -> A,
     backend: HostBackend,
 ) -> Result<(), AnyError> {
     let addr = resolve(listen).map_err(|e| format!("{listen}: {e}"))?;
@@ -171,6 +172,7 @@ pub fn run_host<A: Acceptor + 'static>(
             Box::new(NullInjector::default())
         }
     };
+    let mut acceptor = make_acceptor(inj.screen_size());
     let stop = Arc::new(AtomicBool::new(false));
     {
         let stop = Arc::clone(&stop);
