@@ -13,6 +13,7 @@ pub mod firewall;
 #[cfg(feature = "gui")]
 pub mod gui;
 pub mod host;
+pub mod linux_perms;
 pub mod logbuf;
 pub mod mdns;
 pub mod netinfo;

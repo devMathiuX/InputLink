@@ -15,6 +15,7 @@ use crate::client::{SENS_MAX, SENS_MIN};
 use crate::config::{self, Config};
 use crate::diag::{Diagnoser, Health, Sample};
 use crate::firewall;
+use crate::linux_perms;
 use crate::logbuf::LogBuffer;
 use crate::mdns::{self, Found};
 use crate::netinfo;
@@ -228,6 +229,130 @@ fn note(ui: &mut egui::Ui, color: Color32, text: &str) {
         });
 }
 
+// ----------------------------------------------------- linux permissions ---
+
+/// Which device the current screen needs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Need {
+    /// Read /dev/input/event* (client).
+    Input,
+    /// Write /dev/uinput (host).
+    Uinput,
+}
+
+/// Result slot filled by the installer thread.
+type FixSlot = Arc<Mutex<Option<Result<(), String>>>>;
+
+/// "Arreglar permisos" panel (Linux). Checks access every 2 s (opening the
+/// device files is cheap) and runs the pkexec installer off the UI thread.
+#[derive(Default)]
+struct PermUi {
+    access: Option<(Instant, linux_perms::Access)>,
+    running: Option<FixSlot>,
+    msg: Option<(Color32, String)>,
+}
+
+impl PermUi {
+    fn ok(&mut self, need: Need) -> bool {
+        if !cfg!(target_os = "linux") {
+            return true;
+        }
+        let stale = self
+            .access
+            .is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(2));
+        if stale {
+            self.access = Some((Instant::now(), linux_perms::access()));
+        }
+        let a = self.access.map(|(_, a)| a).unwrap_or_default();
+        match need {
+            Need::Input => a.client_ok(),
+            Need::Uinput => a.write_uinput,
+        }
+    }
+
+    /// Draws the panel when access is missing. Returns true right after a
+    /// successful fix (the caller retries what failed).
+    fn ui(&mut self, ui: &mut egui::Ui, need: Need) -> bool {
+        let mut fixed = false;
+        let done = self
+            .running
+            .as_ref()
+            .and_then(|r| r.lock().ok().and_then(|mut g| g.take()));
+        if let Some(r) = done {
+            self.running = None;
+            self.access = None;
+            let ok = self.ok(need);
+            self.msg = Some(match r {
+                Ok(()) if ok => {
+                    fixed = true;
+                    (GREEN, "Listo: permisos arreglados.".into())
+                }
+                Ok(()) => (
+                    AMBER,
+                    "La regla quedó instalada, pero este usuario todavía no tiene acceso. \
+                     Cerrá sesión y volvé a entrar (o reiniciá) y abrí InputLink de nuevo."
+                        .into(),
+                ),
+                Err(e) => (RED, format!("No se pudo: {e}.")),
+            });
+        }
+        if self.running.is_none() && self.ok(need) {
+            if let Some((c, m)) = &self.msg
+                && *c == GREEN
+            {
+                note(ui, *c, m);
+                ui.add_space(8.0);
+            }
+            return fixed;
+        }
+
+        let what = match need {
+            Need::Input => "leer el teclado y el mouse de esta máquina (/dev/input)",
+            Need::Uinput => "mover el mouse y escribir en esta máquina (/dev/uinput)",
+        };
+        note(
+            ui,
+            AMBER,
+            &format!(
+                "Linux no deja a InputLink {what}. Se arregla una sola vez: \
+                 tocá el botón y poné tu contraseña."
+            ),
+        );
+        ui.add_space(6.0);
+        if self.running.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Esperando la contraseña…");
+            });
+        } else if ui
+            .button(RichText::new("Arreglar permisos (pide tu contraseña)").size(16.0))
+            .clicked()
+        {
+            let slot = Arc::new(Mutex::new(None));
+            let s2 = Arc::clone(&slot);
+            std::thread::spawn(move || {
+                let r = linux_perms::fix();
+                if let Ok(mut g) = s2.lock() {
+                    *g = Some(r);
+                }
+            });
+            self.running = Some(slot);
+            self.msg = None;
+        }
+        if let Some((c, m)) = &self.msg {
+            ui.add_space(6.0);
+            note(ui, *c, m);
+        }
+        ui.small(format!(
+            "Sin la app: {}. Instala {} (acceso para el usuario frente a la máquina).",
+            linux_perms::manual_command(),
+            linux_perms::RULES_PATH
+        ));
+        ui.add_space(8.0);
+        fixed
+    }
+}
+
 fn copy_row(ui: &mut egui::Ui, label: &str, value: &str, size: f32) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(label).size(14.0));
@@ -245,6 +370,7 @@ struct HostUi {
     error: Option<String>,
     firewall_msg: Option<String>,
     confirm_new_code: bool,
+    perms: PermUi,
 }
 
 impl HostUi {
@@ -272,12 +398,14 @@ impl HostUi {
                 error: None,
                 firewall_msg: None,
                 confirm_new_code: false,
+                perms: PermUi::default(),
             },
             Err(e) => Self {
                 svc: None,
                 error: Some(e.to_string()),
                 firewall_msg: None,
                 confirm_new_code: false,
+                perms: PermUi::default(),
             },
         }
     }
@@ -308,6 +436,13 @@ impl HostUi {
         });
         ui.separator();
 
+        let dry = std::env::var_os("INPUTLINK_DRY_RUN").is_some();
+        if !dry && self.perms.ui(ui, Need::Uinput) {
+            let perms = std::mem::take(&mut self.perms);
+            self.restart(cfg, dir, None, false);
+            self.perms = perms;
+            return back;
+        }
         if let Some(e) = &self.error {
             note(ui, RED, &format!("No se pudo iniciar el host:\n\n{e}"));
             ui.add_space(8.0);
@@ -510,6 +645,7 @@ struct ClientUi {
     error: Option<String>,
     sens: f64,
     sens_sent: Option<Instant>,
+    perms: PermUi,
 }
 
 impl Drop for ClientUi {
@@ -561,6 +697,7 @@ impl ClientUi {
             error: None,
             sens: 1.0,
             sens_sent: None,
+            perms: PermUi::default(),
         }
     }
 
@@ -627,6 +764,9 @@ impl ClientUi {
         if self.svc.is_some() {
             self.connected_ui(ui, cfg);
             return back;
+        }
+        if self.perms.ui(ui, Need::Input) {
+            self.error = None;
         }
 
         // Pairing in progress / finished.

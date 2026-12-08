@@ -47,6 +47,9 @@ Diseño completo, formatos de paquete byte a byte y trade-offs en
    sensibilidad. `Ctrl+Alt+Espacio` alterna entre la máquina local y el host, y
    `Ctrl+Alt+Shift+Esc` suelta todo.
 
+En Linux, si la ventana muestra **Arreglar permisos**, tocalo y poné tu
+contraseña (una sola vez; con el `.deb` no aparece).
+
 Si algo falla, la ventana dice qué pasa en castellano (firewall, IP
 equivocada, falta emparejar, etc.) y qué hacer. Todo lo de abajo es para
 usarlo desde la línea de comandos o para ajustar detalles.
@@ -120,15 +123,22 @@ El cliente lee `/dev/input/event*` (evdev, con `EVIOCGRAB` para el grab
 exclusivo) y el host escribe en `/dev/uinput`. Funciona igual en X11, en
 Wayland y en la consola, porque trabaja por debajo del compositor.
 
-```sh
-sudo cp packaging/linux/70-inputlink.rules /etc/udev/rules.d/
-echo uinput | sudo tee /etc/modules-load.d/uinput.conf
-sudo modprobe uinput && sudo udevadm control --reload && sudo udevadm trigger
-sudo usermod -aG input "$USER"      # cerrar sesión y volver a entrar
-```
+Por defecto solo root puede usar esos dispositivos. **Se arregla solo:**
 
-**Seguridad:** cualquier miembro del grupo `input` puede leer todo lo que se
-teclea, contraseñas incluidas. Hacelo solo en máquinas propias.
+* **`.deb`:** el paquete instala la regla udev y la aplica al instalarse.
+  No hay que hacer nada.
+* **Tarball:** la app muestra el botón **Arreglar permisos**, que pide la
+  contraseña una vez. Desde consola: `inputlink permisos`.
+
+La regla (`70-inputlink.rules`) usa `uaccess`: systemd-logind le da acceso
+al usuario que está sentado frente a la máquina, al instante, sin agregarlo
+a ningún grupo y sin cerrar sesión. Por SSH o sin escritorio, agregá el
+usuario al grupo `input` (`sudo usermod -aG input "$USER"` y volvé a entrar).
+
+**Seguridad:** con la regla, cualquier programa que corra como ese usuario
+puede leer todo lo que se teclea, contraseñas incluidas, e inyectar entrada.
+Usalo solo en máquinas propias. Para deshacerlo, desinstalá el `.deb` o borrá
+`/etc/udev/rules.d/70-inputlink.rules`.
 
 Prioridad tiempo real (opcional): para `SCHED_FIFO` hace falta
 `CAP_SYS_NICE` (`sudo setcap cap_sys_nice+ep $(which inputlink)`) o un límite
@@ -297,9 +307,10 @@ costo de despertar los hilos. Para Wi-Fi o mouse de 4–8 kHz se recomienda
 ## Solución de problemas
 
 **Linux / Wayland**
-* `Permission denied` en `/dev/input` o `/dev/uinput`: aplicá la regla udev,
-  agregá tu usuario al grupo `input` y volvé a iniciar sesión (`id` tiene que
-  mostrar `input`).
+* `sin permiso para leer ... /dev/input` o `Permission denied` en
+  `/dev/uinput`: tocá **Arreglar permisos** en la app, o corré
+  `inputlink permisos`. Si después de eso sigue igual, cerrá sesión y volvé a
+  entrar.
 * No hay edge switching saliente en Wayland: Wayland no expone la posición
   global del cursor. La alternativa correcta, el portal `InputCapture`
   (libei), necesitaría dependencias fuera del alcance de este proyecto. Usá el

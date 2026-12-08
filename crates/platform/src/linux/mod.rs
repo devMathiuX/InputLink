@@ -15,5 +15,5 @@ pub use inject::UinputInjector;
 /// Name prefix of our virtual devices (the capture side skips them).
 pub const VIRTUAL_PREFIX: &str = "InputLink";
 
-pub(crate) const PERM_HINT_INPUT: &str = "agregá tu usuario al grupo `input` (sudo usermod -aG input $USER, y volvé a iniciar sesión) o instalá la regla udev de packaging/linux/70-inputlink.rules";
-pub(crate) const PERM_HINT_UINPUT: &str = "cargá el módulo (sudo modprobe uinput) e instalá la regla udev de packaging/linux/70-inputlink.rules para dar acceso de escritura a /dev/uinput";
+pub(crate) const PERM_HINT_INPUT: &str = "en la app tocá \"Arreglar permisos\", o corré `inputlink permisos` (pide la contraseña una vez)";
+pub(crate) const PERM_HINT_UINPUT: &str = "en la app tocá \"Arreglar permisos\", o corré `inputlink permisos` (pide la contraseña una vez)";
