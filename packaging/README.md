@@ -12,8 +12,11 @@ git push origin v0.1.0
 ```
 
 Genera: tarball y `.deb` para Linux x86_64 y ARM64, un `.zip` para Windows
-x86_64 y un tarball universal (Intel + Apple Silicon) para macOS, con firma
-ad-hoc. Además publica `SHA256SUMS.txt`. Para una versión nueva: subí
+x86_64 y un `.zip` con `InputLink.app` universal (Intel + Apple Silicon) para
+macOS, con firma ad-hoc. En todos, el doble clic abre la app (`inputlink-gui`):
+en Windows se llama `InputLink.exe` y la consola va en `linea-de-comandos\`;
+el `.deb` instala `inputlink.desktop`; en macOS la consola va dentro del
+bundle (`Contents/MacOS/inputlink`). Además publica `SHA256SUMS.txt`. Para una versión nueva: subí
 `version` en `Cargo.toml` (`[workspace.package]`), mergeá y empujá el tag.
 Desde *Actions → Release → Run workflow* se puede hacer una corrida de prueba:
 arma todo como artefactos, pero no publica.
@@ -21,7 +24,7 @@ arma todo como artefactos, pero no publica.
 Los binarios del release no tienen firma de Developer ID (macOS) ni
 Authenticode (Windows). Las secciones de abajo explican cómo agregarlas.
 
-Todos los paquetes salen del binario `inputlink` compilado con el perfil
+Todos los paquetes salen de los binarios `inputlink` e `inputlink-gui` compilados con el perfil
 `release` (`lto = "fat"`, `codegen-units = 1`, `opt-level = 3`).
 
 ## Linux
@@ -100,14 +103,16 @@ invalida el permiso. Por eso conviene distribuirlo como `.app` firmada:
 cargo build --release -p inputlink --target aarch64-apple-darwin
 cargo build --release -p inputlink --target x86_64-apple-darwin
 mkdir -p InputLink.app/Contents/MacOS
-lipo -create -output InputLink.app/Contents/MacOS/inputlink \
-  target/aarch64-apple-darwin/release/inputlink target/x86_64-apple-darwin/release/inputlink
+for b in inputlink inputlink-gui; do   # Info.plist arranca inputlink-gui
+  lipo -create -output InputLink.app/Contents/MacOS/$b \
+    target/aarch64-apple-darwin/release/$b target/x86_64-apple-darwin/release/$b
+done
 cp packaging/macos/Info.plist InputLink.app/Contents/
 
 # Firma con Developer ID + hardened runtime
 codesign --force --options runtime --timestamp \
   --entitlements packaging/macos/entitlements.plist \
-  --sign "Developer ID Application: TU NOMBRE (TEAMID)" InputLink.app
+  --deep --sign "Developer ID Application: TU NOMBRE (TEAMID)" InputLink.app
 
 # Notarización
 ditto -c -k --keepParent InputLink.app InputLink.zip

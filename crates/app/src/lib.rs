@@ -8,7 +8,25 @@
 
 pub mod client;
 pub mod config;
+pub mod diag;
+pub mod firewall;
+#[cfg(feature = "gui")]
+pub mod gui;
 pub mod host;
+pub mod logbuf;
 pub mod mdns;
+pub mod netinfo;
 pub mod run;
+pub mod service;
 pub mod trust;
+
+/// Entry point of the graphical app (`inputlink-gui`, `inputlink gui`).
+#[cfg(feature = "gui")]
+pub fn gui_main() -> Result<(), run::AnyError> {
+    let path = config::default_path();
+    let cfg = config::Config::load(&path)?;
+    let logs = logbuf::LogBuffer::default();
+    run::init_logging(&cfg.general.log_level, Some(logs.clone()));
+    run::install_panic_safety();
+    gui::run(cfg, path, logs)
+}

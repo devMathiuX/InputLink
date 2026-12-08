@@ -31,6 +31,26 @@ Diseño completo, formatos de paquete byte a byte y trade-offs en
 
 ---
 
+## Empezar en 1 minuto (con la app)
+
+1. Bajá el archivo de tu sistema desde
+   **[Releases](https://github.com/devMathiuX/InputLink/releases/latest)** en
+   las **dos** máquinas y abrí **InputLink** (doble clic).
+2. En la máquina que vas a **controlar** (la del juego) elegí **Host**. La
+   ventana muestra en grande su **IP** y el **código de emparejamiento**. En
+   Windows, si aparece el aviso del firewall, tocá **Permitir en el firewall**
+   y aceptá el pedido de administrador.
+3. En la máquina donde están el **teclado y el mouse** elegí **Cliente**. El
+   host aparece solo en la lista (o escribí su IP a mano), pegá el código y
+   tocá **Emparejar**, después **Conectar**.
+4. Listo: la ventana del cliente muestra el estado, los atajos y la
+   sensibilidad. `Ctrl+Alt+Espacio` alterna entre la máquina local y el host, y
+   `Ctrl+Alt+Shift+Esc` suelta todo.
+
+Si algo falla, la ventana dice qué pasa en castellano (firewall, IP
+equivocada, falta emparejar, etc.) y qué hacer. Todo lo de abajo es para
+usarlo desde la línea de comandos o para ajustar detalles.
+
 ## Instalación
 
 ### Descarga (recomendado)
@@ -41,21 +61,24 @@ Bajá el archivo de tu sistema desde
 | Sistema | Archivo |
 |---|---|
 | Windows 10/11 (x64) | `inputlink-vX.Y.Z-windows-x86_64.zip` |
-| macOS 11+ (Intel y Apple Silicon) | `inputlink-vX.Y.Z-macos-universal.tar.gz` |
+| macOS 11+ (Intel y Apple Silicon) | `inputlink-vX.Y.Z-macos-universal.zip` |
 | Debian/Ubuntu (x64 / ARM64) | `inputlink_X.Y.Z-1_amd64.deb` / `..._arm64.deb` |
 | Otras distros Linux (x64 / ARM64) | `inputlink-vX.Y.Z-linux-x86_64.tar.gz` / `...-linux-aarch64.tar.gz` |
 
 `SHA256SUMS.txt` tiene los hashes para verificar la descarga.
 
-```sh
-# Debian/Ubuntu
-sudo apt install ./inputlink_*_amd64.deb
-# Linux (tarball) y macOS
-tar xzf inputlink-*.tar.gz && cd inputlink-*/ && ./inputlink --help
-```
+* **Windows:** descomprimí el `.zip` y abrí `InputLink.exe` (la app). La
+  versión de consola está en `linea-de-comandos\inputlink.exe`.
+* **macOS:** descomprimí el `.zip` y abrí `InputLink.app` (podés moverla a
+  Aplicaciones). La versión de consola está dentro:
+  `InputLink.app/Contents/MacOS/inputlink`.
+* **Debian/Ubuntu:** `sudo apt install ./inputlink_*_amd64.deb`. Aparece
+  **InputLink** en el menú de aplicaciones; en consola, `inputlink`.
+* **Otras distros:** `tar xzf inputlink-*.tar.gz && cd inputlink-*/ && ./inputlink-gui`
+  (la app necesita `libxkbcommon-x11` y OpenGL, presentes en cualquier
+  escritorio). En consola, `./inputlink`.
 
-En Windows, descomprimí el `.zip` y ejecutá `inputlink.exe` desde una consola
-(PowerShell o cmd). Después seguí con [Permisos](#permisos-por-sistema-operativo).
+Después seguí con [Permisos](#permisos-por-sistema-operativo).
 
 > **Los binarios no están firmados con un certificado de desarrollador:**
 > * **Windows** muestra SmartScreen ("Windows protegió su PC"): *Más
@@ -63,7 +86,7 @@ En Windows, descomprimí el `.zip` y ejecutá `inputlink.exe` desde una consola
 >   (ver "Antivirus" en Solución de problemas).
 > * **macOS** (Gatekeeper) lo bloquea la primera vez porque fue descargado de
 >   internet. Sacale la cuarentena:
->   `xattr -d com.apple.quarantine ./inputlink`
+>   `xattr -dr com.apple.quarantine InputLink.app`
 >   o, en Ajustes del Sistema → Privacidad y seguridad, *Abrir igualmente*.
 >
 > Para distribuir binarios firmados y notarizados, ver
@@ -71,14 +94,17 @@ En Windows, descomprimí el `.zip` y ejecutá `inputlink.exe` desde una consola
 
 ### Desde el código
 
-Necesitás Rust estable ≥ 1.88 y un compilador C del sistema (gcc/clang, MSVC
+Necesitás Rust estable ≥ 1.95 y un compilador C del sistema (gcc/clang, MSVC
 o Xcode CLT), que usa el backend criptográfico `ring`.
 
 ```sh
 git clone https://github.com/devMathiuX/InputLink && cd InputLink
 cargo build --release
-./target/release/inputlink --help
+./target/release/inputlink --help      # consola
+./target/release/inputlink-gui         # app (también: inputlink gui)
 ```
+
+Sin la app (sin dependencias gráficas): `cargo build --release --no-default-features --features fast-crypto`.
 
 Sin compilador C: `cargo build --release --no-default-features` usa el
 ChaCha20 en Rust puro de `snow`. Es unas 6 veces más lento por paquete
@@ -149,8 +175,24 @@ En el **host**:
 inputlink host --pair
 ```
 
-El host muestra un código del estilo `6HXV5-3TD3A-4AX5I-63APY-2M5GIE` y su
-huella, y deja abierta una ventana de emparejamiento de 5 minutos.
+El host muestra **su IP**, el código (del estilo
+`6HXV5-3TD3A-4AX5I-63APY-2M5GIE`) y su huella, con los comandos listos para
+copiar en el cliente. La ventana de emparejamiento queda abierta 5 minutos:
+
+```
+  ══ InputLink host "pc-gamer" ══
+  IP de este equipo: 192.168.1.50  (eth0)
+  Puerto:            UDP 24850
+
+  1) Emparejar, en el cliente (una sola vez):
+       inputlink pair 192.168.1.50 6HXV5-3TD3A-4AX5I-63APY-2M5GIE
+  2) Conectar:
+       inputlink client -H 192.168.1.50
+```
+
+Para ver la IP del host en cualquier momento, sin arrancarlo, usá
+`inputlink ip`. Si el host tiene varias interfaces (VPN, Docker, Wi-Fi y cable
+a la vez), las lista todas y marca primero la de la ruta por defecto.
 
 En el **cliente**:
 
@@ -288,9 +330,21 @@ costo de despertar los hilos. Para Wi-Fi o mouse de 4–8 kHz se recomienda
   juego.
 
 **Red**
+* El cliente no ve el host en la lista: escribí la IP que muestra el host en
+  el campo manual. mDNS (UDP 5353) a veces no cruza routers, redes de
+  invitados, VPN o Wi-Fi con "aislamiento de clientes".
 * `sin respuesta (host apagado, firewall o código de emparejamiento
-  incorrecto)`: abrí UDP 24850 (y UDP 5353 para mDNS) en el firewall del host.
-  También revisá el código.
+  incorrecto)`: hay que abrir UDP 24850 (y UDP 5353 para mDNS) en el host.
+  * **Windows:** en la app, botón **Permitir en el firewall** (pide
+    administrador una vez). Desde consola, el host imprime el comando `netsh`
+    exacto. Si Windows creó una regla de *bloqueo* al tocar "Cancelar" en su
+    aviso, el host lo detecta y lo dice: borrala en *Firewall de Windows →
+    Configuración avanzada → Reglas de entrada*.
+  * **macOS 15+:** aceptá el aviso de **Red local** (o habilitalo en Ajustes →
+    Privacidad y seguridad → Red local).
+  * **Linux:** `sudo ufw allow 24850/udp` (o el equivalente de `firewalld`).
+  * También revisá el código.
+* `inputlink ip` muestra las IP de la máquina.
 * `¡la clave del host cambió!`: si reinstalaste el host, borrá su línea en
   `known_hosts` y volvé a emparejar. Si no lo reinstalaste, puede ser un ataque.
 

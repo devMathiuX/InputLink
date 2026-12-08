@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=InputLink
+GenericName=Teclado y mouse remotos
+Comment=Usá el teclado y el mouse de una computadora en otra, por la red local
+Exec=inputlink-gui
+Icon=input-keyboard
+Terminal=false
+Categories=Utility;Network;
+Keywords=kvm;keyboard;mouse;teclado;

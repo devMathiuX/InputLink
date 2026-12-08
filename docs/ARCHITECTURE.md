@@ -19,7 +19,8 @@ inputlink/
 │   ├── hotkeys/   (inputlink-hotkeys)  parser "ctrl+alt+space" y matcher
 │   ├── platform/  (inputlink-platform) traits InputCapture / InputInjector,
 │   │                                   backends linux/windows/macos + prioridad de hilos
-│   └── app/       (inputlink)          CLI clap, config TOML, orquestación, bench
+│   └── app/       (inputlink)          CLI clap, config TOML, orquestación, bench,
+│                                       servicios host/cliente, GUI (eframe), red/firewall
 └── docs/
 ```
 
@@ -210,6 +211,37 @@ eso los `cargo check --target` cruzados desde Linux usan `--no-default-features`
 * Reconexión con backoff exponencial (50 ms → 2 s, con jitter).
 * Hilos calientes sin `unwrap`/`expect`/indexado que pueda paniquear: errores
   se cuentan y se loguean fuera de la ruta crítica.
+
+### 3.9 GUI y "listo para usar"
+
+* **`service.rs`**: `HostService` y `ClientService` arrancan los mismos hilos
+  que la CLI (captura, red, inyección) y exponen solo estado compartido con
+  atómicos (`HostShared`, `ClientShared`). La CLI y la GUI usan los mismos
+  servicios, así que no hay dos caminos de código para la entrada.
+* **La GUI no está en la ruta crítica.** Corre en el hilo principal, lee esos
+  atómicos y repinta cada 250 ms. Ningún evento de entrada pasa por ella. El
+  único dato que escribe es la sensibilidad pedida (`sensitivity_request`), que
+  el pipeline del cliente aplica en `on_idle`.
+* **`eframe`/`egui` 0.38** (dependencia nueva, feature `gui`, activa por
+  defecto). Justificación: es la única opción en Rust puro que da una ventana
+  nativa en Windows, macOS, X11 y Wayland con un solo código y sin runtime
+  externo (GTK, Qt, WebView). Se compila con `default-features = false` y solo
+  `glow` (OpenGL), `x11`, `wayland` y `default_fonts`. Sube el MSRV a 1.95.
+  `--no-default-features --features fast-crypto` la deja afuera por completo.
+  Binario aparte `inputlink-gui` (subsistema Windows, sin consola).
+* **`netinfo.rs`** (`if-addrs`, dependencia nueva y chica: enumerar
+  interfaces sin `unsafe` propio en las tres plataformas). Ordena las IPv4
+  privadas, prefiriendo la de la ruta por defecto, y arma el banner del host
+  con los comandos listos para copiar. `mdns.rs` usa el mismo criterio para
+  quedarse con la mejor IP de cada host descubierto.
+* **`firewall.rs`**: en Windows crea una regla de entrada UDP por ejecutable
+  (`netsh advfirewall`, `remoteip=localsubnet`), pide elevación con UAC si hace
+  falta y detecta reglas de bloqueo que Windows crea cuando se cancela su
+  aviso. En macOS y Linux solo da la indicación exacta.
+* **`diag.rs`**: máquina de estados que mira el estado del enlace y los
+  rechazos del handshake (`noise::Reject`) y produce un diagnóstico en
+  castellano: host apagado o firewall, IP equivocada, falta emparejar, clave
+  cambiada.
 
 ## 4. Formato binario (todo little-endian)
 

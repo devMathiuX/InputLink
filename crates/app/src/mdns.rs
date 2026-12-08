@@ -63,6 +63,27 @@ pub struct Found {
     pub key: Option<PubKey>,
 }
 
+/// Pick the address a client should use: LAN ranges first, loopback only if
+/// it is the only one (same machine).
+fn best_ip(mut ips: Vec<std::net::Ipv4Addr>) -> Option<std::net::Ipv4Addr> {
+    ips.sort_by_key(|ip| {
+        let o = ip.octets();
+        let rank = if ip.is_loopback() {
+            9
+        } else if ip.is_link_local() {
+            8
+        } else if o[0] == 192 && o[1] == 168 {
+            0
+        } else if ip.is_private() {
+            1
+        } else {
+            2
+        };
+        (rank, *ip)
+    });
+    ips.first().copied()
+}
+
 /// Browse for `timeout`, calling `stop_when` on each result (return true to stop).
 pub fn browse(
     timeout: Duration,
@@ -75,7 +96,7 @@ pub fn browse(
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
         let Ok(ev) = rx.recv_timeout(left) else { break };
         if let ServiceEvent::ServiceResolved(s) = ev {
-            let Some(ip) = s.get_addresses_v4().into_iter().min() else {
+            let Some(ip) = best_ip(s.get_addresses_v4().into_iter().collect()) else {
                 continue;
             };
             let f = Found {
@@ -86,7 +107,13 @@ pub fn browse(
                 addr: SocketAddr::new(IpAddr::V4(ip), s.get_port()),
                 key: s.get_property_val_str("pk").and_then(from_hex::<32>),
             };
-            if out.iter().any(|o| o.name == f.name) {
+            if let Some(o) = out.iter_mut().find(|o| o.name == f.name) {
+                // Same host seen on another interface: keep the better IP.
+                if let (IpAddr::V4(a), IpAddr::V4(b)) = (o.addr.ip(), f.addr.ip())
+                    && best_ip(vec![a, b]) == Some(b)
+                {
+                    o.addr = f.addr;
+                }
                 continue;
             }
             let stop = stop_when(&f);
@@ -119,6 +146,17 @@ pub fn resolve(name: &str, timeout: Duration) -> Result<Found, MdnsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefers_lan_over_loopback() {
+        let ip = |s: &str| s.parse::<std::net::Ipv4Addr>().unwrap();
+        assert_eq!(
+            best_ip(vec![ip("127.0.0.1"), ip("172.17.0.1"), ip("192.168.1.9")]),
+            Some(ip("192.168.1.9"))
+        );
+        assert_eq!(best_ip(vec![ip("127.0.0.1")]), Some(ip("127.0.0.1")));
+        assert_eq!(best_ip(vec![]), None);
+    }
 
     #[test]
     fn labels_are_dns_safe() {
