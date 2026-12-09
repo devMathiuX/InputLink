@@ -3,7 +3,9 @@ name: CI
 on:
   push:
     branches: [main, implementacion]
-    tags: ["v*"]
+    # No tag trigger: the tagged commit was already checked on main, and the
+    # Release workflow builds it again. A second run only competes for the
+    # scarce macOS runners (v0.2.0's tag run was cancelled waiting for one).
   pull_request:
 
 permissions:
