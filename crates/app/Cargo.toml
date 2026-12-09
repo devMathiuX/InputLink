@@ -15,14 +15,17 @@ priority = "optional"
 extended-description = """\
 Comparte teclado y mouse entre equipos de la LAN con latencia mínima \
 (pensado para gaming). Cifrado Noise y emparejamiento por código. \
-La regla udev se instala en /usr/share/inputlink y NO se activa sola: \
-ver /usr/share/doc/inputlink/README.md."""
+Instala una regla udev que da acceso a /dev/input y /dev/uinput al \
+usuario sentado frente a la máquina (uaccess) y carga uinput, así funciona \
+sin configurar nada. Ver /usr/share/doc/inputlink/README.md."""
+maintainer-scripts = "../../packaging/linux/debian/"
 depends = "$auto, libxkbcommon-x11-0, libgl1"
 assets = [
     ["target/release/inputlink", "usr/bin/", "755"],
     ["target/release/inputlink-gui", "usr/bin/", "755"],
     ["../../packaging/linux/inputlink.desktop", "usr/share/applications/", "644"],
-    ["../../packaging/linux/70-inputlink.rules", "usr/share/inputlink/", "644"],
+    ["../../packaging/linux/70-inputlink.rules", "lib/udev/rules.d/", "644"],
+    ["../../packaging/linux/inputlink-modules.conf", "usr/lib/modules-load.d/inputlink.conf", "644"],
     ["../../README.md", "usr/share/doc/inputlink/", "644"],
     ["../../config.example.toml", "usr/share/doc/inputlink/", "644"],
 ]

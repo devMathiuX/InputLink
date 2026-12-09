@@ -1,11 +1,20 @@
 # InputLink: acceso sin root a /dev/uinput (host) y /dev/input/event* (cliente).
-# Instalar:
-#   sudo cp 70-inputlink.rules /etc/udev/rules.d/
-#   echo uinput | sudo tee /etc/modules-load.d/uinput.conf
-#   sudo modprobe uinput && sudo udevadm control --reload && sudo udevadm trigger
-#   sudo usermod -aG input $USER   # y volver a iniciar sesión
 #
-# Seguridad: todo miembro del grupo `input` puede leer TODO lo que se teclea
-# (incluidas contraseñas) e inyectar entrada. Usalo solo en equipos propios.
-KERNEL=="uinput", SUBSYSTEM=="misc", MODE="0660", GROUP="input", OPTIONS+="static_node=uinput"
-SUBSYSTEM=="input", KERNEL=="event*", MODE="0660", GROUP="input"
+# Lo instala solo el paquete .deb, o el botón "Arreglar permisos" de la app,
+# o `inputlink permisos`. A mano:
+#   sudo cp 70-inputlink.rules /etc/udev/rules.d/
+#   echo uinput | sudo tee /etc/modules-load.d/inputlink.conf
+#   sudo modprobe uinput && sudo udevadm control --reload
+#   sudo udevadm trigger --subsystem-match=input --subsystem-match=misc --action=change
+#
+# `uaccess`: systemd-logind da acceso al usuario que está sentado frente a la
+# máquina (sesión local activa), sin grupos y sin cerrar sesión. Es lo mismo
+# que hacen Steam y otros programas de mandos.
+# `GROUP="input"`: además, los miembros del grupo `input` (sesiones sin
+# escritorio, por ejemplo SSH).
+#
+# Seguridad: con esto, cualquier programa que corra como ese usuario puede
+# leer TODO lo que se teclea (incluidas contraseñas) e inyectar entrada.
+# Usalo solo en equipos propios.
+KERNEL=="uinput", SUBSYSTEM=="misc", MODE="0660", GROUP="input", TAG+="uaccess", OPTIONS+="static_node=uinput"
+SUBSYSTEM=="input", KERNEL=="event*", MODE="0660", GROUP="input", TAG+="uaccess"

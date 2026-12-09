@@ -81,6 +81,9 @@ enum Cmd {
     Gui,
     /// Mostrar las IP de este equipo (lo que hay que poner en el cliente).
     Ip,
+    /// Linux: dar acceso al teclado/mouse (/dev/input) y a /dev/uinput.
+    /// Instala la regla udev; pide la contraseña una vez.
+    Permisos,
     /// Buscar hosts InputLink en la red local (mDNS).
     Discover {
         /// Segundos de búsqueda.
@@ -150,6 +153,31 @@ fn real_main() -> Result<(), AnyError> {
                     None
                 )
             );
+            Ok(())
+        }
+        Cmd::Permisos => {
+            use inputlink::linux_perms as lp;
+            if !cfg!(target_os = "linux") {
+                println!("solo hace falta en Linux: en este sistema no hay nada que hacer");
+                return Ok(());
+            }
+            println!(
+                "instalando {} (te va a pedir la contraseña)...",
+                lp::RULES_PATH
+            );
+            lp::fix()?;
+            let a = lp::access();
+            println!(
+                "teclado/mouse (cliente): {}\n/dev/uinput (host): {}",
+                if a.client_ok() { "OK" } else { "sin acceso" },
+                if a.write_uinput { "OK" } else { "sin acceso" },
+            );
+            if !(a.client_ok() && a.write_uinput) {
+                println!(
+                    "si sigue sin acceso: cerrá sesión y volvé a entrar (o reiniciá). \
+                     Por SSH, agregá tu usuario al grupo input: sudo usermod -aG input $USER"
+                );
+            }
             Ok(())
         }
         Cmd::Discover { secs } => {

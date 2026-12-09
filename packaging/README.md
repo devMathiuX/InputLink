@@ -37,17 +37,15 @@ cargo deb -p inputlink          # → target/debian/inputlink_0.1.0-1_amd64.deb
 sudo apt install ./target/debian/inputlink_*.deb
 ```
 
-El paquete instala `/usr/bin/inputlink` y deja la regla udev en
-`/usr/share/inputlink/70-inputlink.rules`, **sin activarla**. Darle acceso a
-`/dev/input` y `/dev/uinput` al grupo `input` significa que cualquier miembro
-puede leer todo lo que se teclea, así que es una decisión del usuario:
+El paquete instala `/usr/bin/inputlink`, `/usr/bin/inputlink-gui`, la
+entrada de menú, la regla udev en `/lib/udev/rules.d/70-inputlink.rules` y
+`/usr/lib/modules-load.d/inputlink.conf` (carga `uinput`). El `postinst`
+(`packaging/linux/debian/`) carga `uinput` y vuelve a disparar udev, así los
+permisos valen sin reiniciar. La regla usa `uaccess`: da acceso al usuario
+sentado frente a la máquina, sin grupos. Al desinstalar, `postrm` recarga udev.
 
-```sh
-sudo cp /usr/share/inputlink/70-inputlink.rules /etc/udev/rules.d/
-echo uinput | sudo tee /etc/modules-load.d/uinput.conf
-sudo modprobe uinput && sudo udevadm control --reload && sudo udevadm trigger
-sudo usermod -aG input "$USER"     # cerrar sesión y volver a entrar
-```
+Fuera del `.deb`, `inputlink permisos` (o el botón **Arreglar permisos** de la
+app) instala la misma regla en `/etc/udev/rules.d/` con `pkexec`.
 
 ### AppImage
 
