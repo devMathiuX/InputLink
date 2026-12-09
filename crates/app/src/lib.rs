@@ -12,6 +12,8 @@ pub mod diag;
 pub mod firewall;
 #[cfg(feature = "gui")]
 pub mod gui;
+#[cfg(feature = "gui")]
+pub mod gui_theme;
 pub mod host;
 pub mod linux_perms;
 pub mod logbuf;

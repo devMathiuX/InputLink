@@ -229,6 +229,12 @@ eso los `cargo check --target` cruzados desde Linux usan `--no-default-features`
   `glow` (OpenGL), `x11`, `wayland` y `default_fonts`. Sube el MSRV a 1.95.
   `--no-default-features --features fast-crypto` la deja afuera por completo.
   Binario aparte `inputlink-gui` (subsistema Windows, sin consola).
+* **Look (`gui_theme.rs`)**: tema oscuro propio (paleta pizarra, tarjetas,
+  badges, banners de estado, acordeones) dibujado con el `Painter` de egui.
+  Las fuentes van embebidas en el binario (~200 KB, `crates/app/assets/fonts`):
+  Inter y JetBrains Mono (SIL OFL) y un subconjunto de la fuente de íconos
+  Lucide (ISC) con solo los íconos que se usan. Son archivos, no crates: no
+  suman dependencias.
 * **`netinfo.rs`** (`if-addrs`, dependencia nueva y chica: enumerar
   interfaces sin `unsafe` propio en las tres plataformas). Ordena las IPv4
   privadas, prefiriendo la de la ruta por defecto, y arma el banner del host

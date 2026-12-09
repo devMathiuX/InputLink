@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, RichText};
 use tracing::Level;
 
+use crate::gui_theme::{self as th, AMBER, GREEN, RED, Status, TEXT, TEXT_2, TEXT_3, icon};
+
 use crate::client::{SENS_MAX, SENS_MIN};
 use crate::config::{self, Config};
 use crate::diag::{Diagnoser, Health, Sample};
@@ -23,9 +25,6 @@ use crate::run::{AnyError, HostBackend, Target};
 use crate::service::{self, ClientService, HostSecurity, HostService};
 use crate::trust;
 
-const GREEN: Color32 = Color32::from_rgb(0x2e, 0x9e, 0x4f);
-const RED: Color32 = Color32::from_rgb(0xd0, 0x3b, 0x3b);
-const AMBER: Color32 = Color32::from_rgb(0xc8, 0x8a, 0x10);
 const REFRESH: Duration = Duration::from_millis(250);
 
 /// Launch the window (blocks until closed).
@@ -34,15 +33,15 @@ pub fn run(cfg: Config, cfg_path: PathBuf, logs: LogBuffer) -> Result<(), AnyErr
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("InputLink")
-            .with_inner_size([620.0, 720.0])
-            .with_min_inner_size([480.0, 520.0]),
+            .with_inner_size([640.0, 860.0])
+            .with_min_inner_size([520.0, 560.0]),
         ..Default::default()
     };
     eframe::run_native(
         "InputLink",
         options,
         Box::new(move |cc| {
-            cc.egui_ctx.set_zoom_factor(1.15);
+            th::install(&cc.egui_ctx);
             Ok(Box::new(App::new(cfg, dir, logs)))
         }),
     )
@@ -117,15 +116,23 @@ impl eframe::App for App {
         ui.ctx().request_repaint_after(REFRESH);
         let mut back = false;
         let mut choose = None;
-        egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| match &mut self.screen {
-                Screen::Choose => choose = choose_ui(ui),
-                Screen::Host(h) => back = h.ui(ui, &self.cfg, &self.dir),
-                Screen::Client(c) => back = c.ui(ui, &self.cfg, &self.dir),
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(th::BG)
+                    .inner_margin(egui::Margin::symmetric(24, 22)),
+            )
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 14.0;
+                    match &mut self.screen {
+                        Screen::Choose => choose = choose_ui(ui),
+                        Screen::Host(h) => back = h.ui(ui, &self.cfg, &self.dir),
+                        Screen::Client(c) => back = c.ui(ui, &self.cfg, &self.dir),
+                    }
+                    log_ui(ui, &self.logs);
+                });
             });
-            ui.add_space(8.0);
-            log_ui(ui, &self.logs);
-        });
         if let Some(r) = choose {
             self.open(r);
         }
@@ -136,97 +143,96 @@ impl eframe::App for App {
     }
 }
 
-fn big_button(ui: &mut egui::Ui, title: &str, sub: &str) -> bool {
-    let text = format!("{title}\n{sub}");
-    ui.add_sized(
-        [ui.available_width(), 84.0],
-        egui::Button::new(RichText::new(text).size(17.0)),
-    )
-    .clicked()
-}
-
 fn choose_ui(ui: &mut egui::Ui) -> Option<Role> {
-    ui.add_space(12.0);
-    ui.heading(RichText::new("InputLink").size(30.0).strong());
-    ui.label("Usá el teclado y el mouse de una computadora en otra, por la red local.");
-    ui.add_space(20.0);
+    let lan = !netinfo::host_addresses(SocketAddr::from(([0, 0, 0, 0], 0))).is_empty();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(icon::LINK).size(34.0).color(th::CYAN));
+        ui.label(RichText::new("InputLink").font(th::bold(34.0)).color(TEXT));
+        ui.add_space(8.0);
+        if lan {
+            th::badge(ui, "Red local activa", GREEN, true);
+        } else {
+            th::badge(ui, "Sin red local", AMBER, true);
+        }
+    });
+    ui.label(
+        RichText::new("Usá el teclado y el mouse de una computadora en otra, por la red local.")
+            .size(15.5)
+            .color(TEXT_2),
+    );
+    ui.add_space(2.0);
+    ui.separator();
+    ui.add_space(4.0);
     ui.label(
         RichText::new("¿Qué es ESTA computadora?")
-            .size(18.0)
-            .strong(),
+            .font(th::bold(21.0))
+            .color(TEXT),
     );
-    ui.add_space(8.0);
     let mut r = None;
-    if big_button(
+    if th::role_card(
         ui,
+        icon::MONITOR,
+        th::CYAN,
         "HOST",
-        "La que se va a controlar (por ejemplo, la PC donde corre el juego)",
+        "Recibir control (esta PC)",
+        "La que se va a controlar (por ejemplo, la PC donde corre el juego).",
     ) {
         r = Some(Role::Host);
     }
-    ui.add_space(10.0);
-    if big_button(
+    if th::role_card(
         ui,
+        icon::KEYBOARD,
+        th::INDIGO,
         "CLIENTE",
-        "La que tiene el teclado y el mouse que vas a usar",
+        "Controlar otra PC (desde acá)",
+        "La que tiene el teclado y el mouse que vas a usar.",
     ) {
         r = Some(Role::Client);
     }
-    ui.add_space(16.0);
-    ui.label(
-        RichText::new(
-            "Abrí InputLink en las dos computadoras: primero el host, después el cliente.",
-        )
-        .weak(),
-    );
+    th::card(ui, |ui| {
+        ui.horizontal_top(|ui| {
+            ui.label(RichText::new(icon::LIGHTBULB).size(18.0).color(AMBER));
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Abrí InputLink en las dos computadoras: primero el host, después el cliente.",
+                    )
+                    .color(TEXT_2),
+                )
+                .wrap(),
+            );
+        });
+    });
     r
 }
 
 fn log_ui(ui: &mut egui::Ui, logs: &LogBuffer) {
-    egui::CollapsingHeader::new("Registro (detalles técnicos)")
-        .default_open(false)
-        .show(ui, |ui| {
+    th::accordion(
+        ui,
+        "log",
+        "Registro (detalles técnicos)",
+        icon::INFO,
+        |ui| {
             egui::ScrollArea::vertical()
-                .max_height(160.0)
+                .id_salt("log-scroll")
+                .max_height(180.0)
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
                     for l in logs.lines() {
                         let c = match l.level {
                             Level::ERROR => RED,
                             Level::WARN => AMBER,
-                            _ => ui.visuals().text_color(),
+                            _ => TEXT_2,
                         };
-                        ui.label(RichText::new(l.text).monospace().size(11.0).color(c));
+                        ui.label(RichText::new(l.text).font(th::mono(11.5)).color(c));
                     }
                 });
-        });
-}
-
-fn banner(ui: &mut egui::Ui, color: Color32, text: &str) {
-    egui::Frame::new()
-        .fill(color)
-        .inner_margin(12.0)
-        .corner_radius(6.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(text)
-                    .size(18.0)
-                    .strong()
-                    .color(Color32::WHITE),
-            );
-        });
+        },
+    );
 }
 
 fn note(ui: &mut egui::Ui, color: Color32, text: &str) {
-    egui::Frame::new()
-        .stroke(egui::Stroke::new(1.5, color))
-        .inner_margin(10.0)
-        .corner_radius(6.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(text).color(color));
-        });
+    th::note(ui, color, text);
 }
 
 // ----------------------------------------------------- linux permissions ---
@@ -324,9 +330,13 @@ impl PermUi {
                 ui.spinner();
                 ui.label("Esperando la contraseña…");
             });
-        } else if ui
-            .button(RichText::new("Arreglar permisos (pide tu contraseña)").size(16.0))
-            .clicked()
+        } else if th::primary_button(
+            ui,
+            icon::SHIELD,
+            "Arreglar permisos (pide tu contraseña)",
+            true,
+        )
+        .clicked()
         {
             let slot = Arc::new(Mutex::new(None));
             let s2 = Arc::clone(&slot);
@@ -343,23 +353,30 @@ impl PermUi {
             ui.add_space(6.0);
             note(ui, *c, m);
         }
-        ui.small(format!(
-            "Sin la app: {}. Instala {} (acceso para el usuario frente a la máquina).",
-            linux_perms::manual_command(),
-            linux_perms::RULES_PATH
-        ));
-        ui.add_space(8.0);
+        th::hint(
+            ui,
+            icon::INFO,
+            &format!(
+                "Sin la app: {}. Instala {} (acceso para el usuario frente a la máquina).",
+                linux_perms::manual_command(),
+                linux_perms::RULES_PATH
+            ),
+        );
         fixed
     }
 }
 
-fn copy_row(ui: &mut egui::Ui, label: &str, value: &str, size: f32) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(14.0));
-        ui.label(RichText::new(value).size(size).monospace().strong());
-        if ui.button("Copiar").clicked() {
-            ui.ctx().copy_text(value.to_owned());
-        }
+/// Big monospace value in its own card, with a "Copiar" button.
+fn copy_card(ui: &mut egui::Ui, value: &str, size: f32) {
+    th::card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(value).font(th::mono(size)).color(TEXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if th::secondary_button(ui, icon::CLIPBOARD, "Copiar").clicked() {
+                    ui.ctx().copy_text(value.to_owned());
+                }
+            });
+        });
     });
 }
 
@@ -425,16 +442,12 @@ impl HostUi {
 
     /// Returns true to go back to the role chooser.
     fn ui(&mut self, ui: &mut egui::Ui, cfg: &Config, dir: &std::path::Path) -> bool {
-        let mut back = false;
-        ui.horizontal(|ui| {
-            ui.heading(RichText::new("Host").size(24.0).strong());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Cambiar de modo").clicked() {
-                    back = true;
-                }
-            });
-        });
-        ui.separator();
+        let back = th::header(
+            ui,
+            "Host",
+            |ui| th::badge(ui, "Modo servidor", th::CYAN, true),
+            Some((icon::REFRESH, "Cambiar de modo")),
+        );
 
         let dry = std::env::var_os("INPUTLINK_DRY_RUN").is_some();
         if !dry && self.perms.ui(ui, Need::Uinput) {
@@ -444,17 +457,21 @@ impl HostUi {
             return back;
         }
         if let Some(e) = &self.error {
-            note(ui, RED, &format!("No se pudo iniciar el host:\n\n{e}"));
-            ui.add_space(8.0);
-            if ui.button("Reintentar").clicked() {
+            th::status(ui, Status::Danger, "No se pudo iniciar el host", Some(e));
+            if th::secondary_button(ui, icon::REFRESH, "Reintentar").clicked() {
                 self.restart(cfg, dir, None, false);
             }
             return back;
         }
         let Some(svc) = &self.svc else { return back };
         if !svc.is_running() {
-            note(ui, RED, "El host se detuvo por un error (ver registro).");
-            if ui.button("Reiniciar").clicked() {
+            th::status(
+                ui,
+                Status::Danger,
+                "El host se detuvo por un error",
+                Some("Mirá el registro abajo para ver el detalle."),
+            );
+            if th::secondary_button(ui, icon::REFRESH, "Reiniciar").clicked() {
                 self.restart(cfg, dir, None, false);
             }
             return back;
@@ -464,56 +481,67 @@ impl HostUi {
         let sh = &svc.shared;
         let client = sh.client.lock().map(|c| c.clone()).unwrap_or_default();
         if sh.controlled.load(Ordering::Acquire) {
-            banner(
+            th::status(
                 ui,
-                RED,
-                &format!("ESTE EQUIPO ESTÁ SIENDO CONTROLADO por «{client}»"),
+                Status::Danger,
+                "ESTE EQUIPO ESTÁ SIENDO CONTROLADO",
+                Some(&format!(
+                    "Desde «{client}». El cliente vuelve con su atajo."
+                )),
             );
         } else if sh.connected.load(Ordering::Acquire) {
-            banner(
+            th::status(
                 ui,
-                GREEN,
-                &format!("«{client}» conectado (todavía no tomó el control)"),
+                Status::Ok,
+                &format!("«{client}» conectado"),
+                Some("Todavía no tomó el control."),
             );
         } else {
-            banner(
+            th::status(
                 ui,
-                Color32::from_rgb(0x3a, 0x5f, 0x9e),
+                Status::Waiting,
                 "Esperando a que se conecte el cliente…",
+                None,
             );
         }
-        ui.add_space(12.0);
 
         let v = &svc.view;
         let port = v.listen.port();
-        ui.label(RichText::new("En el cliente, poné esta IP:").size(15.0));
         match v.addrs.first() {
             Some(first) => {
-                let ep = netinfo::endpoint(first.ip, port);
-                copy_row(ui, "", &ep, 34.0);
+                ui.label(
+                    RichText::new("En el cliente, poné esta IP:")
+                        .size(16.0)
+                        .color(TEXT_2),
+                );
+                copy_card(ui, &netinfo::endpoint(first.ip, port), 36.0);
+                if v.mdns {
+                    th::hint(
+                        ui,
+                        icon::MONITOR,
+                        &format!(
+                            "El cliente también lo ve solo en la lista, como «{}».",
+                            cfg.host.name
+                        ),
+                    );
+                }
                 if v.addrs.len() > 1 {
-                    ui.label(
-                        RichText::new("Otras IP de este equipo (si la de arriba no anda):").weak(),
+                    th::hint(
+                        ui,
+                        icon::NETWORK,
+                        "Otras IP de este equipo (si la de arriba no anda):",
                     );
                     for a in &v.addrs[1..] {
                         ui.label(
                             RichText::new(format!(
-                                "   {}   ({})",
+                                "      {}   ({})",
                                 netinfo::endpoint(a.ip, port),
                                 a.iface
                             ))
-                            .monospace(),
+                            .font(th::mono(13.5))
+                            .color(TEXT_2),
                         );
                     }
-                }
-                if v.mdns {
-                    ui.label(
-                        RichText::new(format!(
-                            "El cliente también lo ve solo en la lista, como «{}».",
-                            cfg.host.name
-                        ))
-                        .weak(),
-                    );
                 }
             }
             None => note(
@@ -522,12 +550,12 @@ impl HostUi {
                 "No se detectó ninguna IP de red local. ¿Está conectado el cable o el Wi-Fi?",
             ),
         }
-        ui.add_space(14.0);
 
         // Pairing.
         let pairing_left = v
             .pairing_until
             .and_then(|t| t.checked_duration_since(Instant::now()));
+        let mut pair_again = false;
         if let Some(code) = v.code {
             match pairing_left {
                 Some(left) => {
@@ -536,63 +564,67 @@ impl HostUi {
                             "Código de emparejamiento (válido {} min más):",
                             left.as_secs().div_ceil(60)
                         ))
-                        .size(15.0),
+                        .size(16.0)
+                        .color(TEXT_2),
                     );
-                    copy_row(ui, "", &code.to_string(), 22.0);
-                    ui.label(
-                        RichText::new(
-                            "En el cliente: elegí este host, escribí el código y tocá «Emparejar». Se hace una sola vez.",
-                        )
-                        .weak(),
+                    copy_card(ui, &code.to_string(), 21.0);
+                    th::hint(
+                        ui,
+                        icon::LOCK,
+                        "En el cliente: elegí este host, escribí el código y tocá «Conectar». Se hace una sola vez.",
                     );
                 }
                 None => {
-                    ui.label(format!(
-                        "Equipos emparejados: {}",
-                        if v.clients.is_empty() {
-                            "ninguno".to_owned()
-                        } else {
-                            v.clients
-                                .iter()
-                                .map(|(n, _)| n.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
+                    th::card(ui, |ui| {
+                        ui.label(
+                            RichText::new("Equipos emparejados")
+                                .font(th::bold(17.0))
+                                .color(TEXT),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::Vec2::new(10.0, 10.0);
+                            if v.clients.is_empty() {
+                                ui.label(RichText::new("Ninguno todavía.").color(TEXT_3));
+                            }
+                            for (n, _) in &v.clients {
+                                th::chip(ui, icon::LAPTOP, n, true);
+                            }
+                            if th::secondary_button(ui, icon::PLUS, "Emparejar otro equipo")
+                                .clicked()
+                            {
+                                pair_again = true;
+                            }
+                        });
+                        if let Some(f) = &v.fingerprint {
+                            ui.label(
+                                RichText::new(format!("Huella de este host: {f}"))
+                                    .font(th::mono(12.5))
+                                    .color(TEXT_3),
+                            );
                         }
-                    ));
-                    if ui
-                        .add(egui::Button::new(
-                            RichText::new("Emparejar otro equipo").size(16.0),
-                        ))
-                        .clicked()
-                    {
-                        self.restart(cfg, dir, Some(Duration::from_secs(10 * 60)), false);
-                        return back;
-                    }
+                    });
                 }
             }
-            if let Some(f) = &v.fingerprint {
-                ui.label(
-                    RichText::new(format!("Huella de este host: {f}"))
-                        .weak()
-                        .small(),
-                );
-            }
+        }
+        if pair_again {
+            self.restart(cfg, dir, Some(Duration::from_secs(10 * 60)), false);
+            return back;
         }
 
         // Firewall.
         if let firewall::Status::NeedsAdmin(_) = &v.firewall {
-            ui.add_space(10.0);
             note(
                 ui,
                 AMBER,
                 "El firewall de Windows puede estar bloqueando a InputLink: el cliente no te va a encontrar.",
             );
-            if ui
-                .add(egui::Button::new(
-                    RichText::new("Permitir InputLink en el firewall (pide administrador)")
-                        .size(15.0),
-                ))
-                .clicked()
+            if th::primary_button(
+                ui,
+                icon::SHIELD,
+                "Permitir InputLink en el firewall (pide administrador)",
+                true,
+            )
+            .clicked()
             {
                 self.firewall_msg = Some(match firewall::elevate() {
                     Ok(()) => match firewall::ensure() {
@@ -606,25 +638,35 @@ impl HostUi {
             }
         }
         if let Some(m) = &self.firewall_msg {
-            ui.label(m);
+            let c = if m.starts_with("Listo") { GREEN } else { AMBER };
+            note(ui, c, m);
         }
 
-        ui.add_space(14.0);
-        ui.collapsing("Opciones avanzadas", |ui| {
+        let mut new_code = false;
+        th::accordion(ui, "host-adv", "Opciones avanzadas", icon::SETTINGS, |ui| {
             if self.confirm_new_code {
-                ui.label("Los equipos ya emparejados van a tener que volver a emparejar. ¿Seguro?");
+                ui.label(
+                    RichText::new(
+                        "Los equipos ya emparejados van a tener que volver a emparejar. ¿Seguro?",
+                    )
+                    .color(TEXT_2),
+                );
                 ui.horizontal(|ui| {
-                    if ui.button("Sí, generar código nuevo").clicked() {
-                        self.restart(cfg, dir, Some(Duration::from_secs(10 * 60)), true);
+                    if th::primary_button(ui, icon::KEY, "Sí, generar código nuevo", true).clicked()
+                    {
+                        new_code = true;
                     }
-                    if ui.button("Cancelar").clicked() {
+                    if th::secondary_button(ui, icon::CIRCLE_X, "Cancelar").clicked() {
                         self.confirm_new_code = false;
                     }
                 });
-            } else if ui.button("Generar un código nuevo").clicked() {
+            } else if th::secondary_button(ui, icon::KEY, "Generar un código nuevo").clicked() {
                 self.confirm_new_code = true;
             }
         });
+        if new_code {
+            self.restart(cfg, dir, Some(Duration::from_secs(10 * 60)), true);
+        }
         back
     }
 }
@@ -750,16 +792,12 @@ impl ClientUi {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, cfg: &Config, dir: &std::path::Path) -> bool {
-        let mut back = false;
-        ui.horizontal(|ui| {
-            ui.heading(RichText::new("Cliente").size(24.0).strong());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Cambiar de modo").clicked() {
-                    back = true;
-                }
-            });
-        });
-        ui.separator();
+        let back = th::header(
+            ui,
+            "Cliente",
+            |ui| th::badge_indigo(ui, "Modo cliente"),
+            Some((icon::REFRESH, "Cambiar de modo")),
+        );
 
         if self.svc.is_some() {
             self.connected_ui(ui, cfg);
@@ -789,31 +827,66 @@ impl ClientUi {
             }
         }
         if self.pairing.is_some() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Emparejando…");
-            });
+            th::status(
+                ui,
+                Status::Waiting,
+                "Emparejando…",
+                Some("Verificando el código con el host."),
+            );
             return back;
         }
 
         if let Some(e) = &self.error {
             note(ui, RED, e);
-            ui.add_space(8.0);
         }
 
-        ui.label(
-            RichText::new("Hosts encontrados en tu red:")
-                .size(16.0)
-                .strong(),
-        );
+        th::section(ui, icon::NETWORK, "Hosts encontrados en tu red:");
         let list = self.found.lock().map(|g| g.clone()).unwrap_or_default();
+        let mut action: Option<(Target, bool)> = None;
         if list.is_empty() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Buscando… (abrí InputLink en modo Host en la otra computadora)");
+            th::status(
+                ui,
+                Status::Waiting,
+                "Buscando… (abrí InputLink en modo Host en la otra computadora)",
+                Some("Las dos PC tienen que estar en la misma red Wi-Fi/Ethernet."),
+            );
+        }
+        for f in &list {
+            let t = Target {
+                addr: f.addr,
+                mdns_key: f.key,
+            };
+            let paired = Self::is_paired(dir, &t);
+            th::card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(icon::MONITOR).size(24.0).color(th::CYAN));
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(RichText::new(&f.name).font(th::bold(17.0)).color(TEXT));
+                        ui.label(
+                            RichText::new(f.addr.to_string())
+                                .font(th::mono(13.0))
+                                .color(TEXT_3),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = if paired {
+                            "Conectar"
+                        } else {
+                            "Emparejar y conectar"
+                        };
+                        if th::primary_button(ui, icon::ARROW_RIGHT, label, true).clicked() {
+                            action = Some((t, !paired));
+                        }
+                        if paired {
+                            ui.label(RichText::new("emparejado").size(13.5).color(GREEN));
+                            ui.label(RichText::new(icon::CIRCLE_CHECK).size(16.0).color(GREEN));
+                        }
+                    });
+                });
             });
         }
-        let mut action: Option<(Target, bool)> = None;
+
         let any_unpaired = list.iter().any(|f| {
             !Self::is_paired(
                 dir,
@@ -837,76 +910,66 @@ impl ClientUi {
                 RichText::new(
                     "Primera vez con ese host: escribí el código que muestra en pantalla",
                 )
-                .size(15.0),
+                .size(16.0)
+                .color(TEXT_2),
             );
-            ui.add(
-                egui::TextEdit::singleline(&mut self.code)
-                    .hint_text("XXXXX-XXXXX-XXXXX-XXXXX-XXXXXX")
-                    .desired_width(f32::INFINITY)
-                    .font(egui::TextStyle::Monospace),
-            );
-            ui.label(
-                RichText::new("Se escribe una sola vez. Los guiones y las mayúsculas no importan.")
-                    .weak(),
-            );
-        }
-
-        ui.add_space(8.0);
-        for f in &list {
-            let t = Target {
-                addr: f.addr,
-                mdns_key: f.key,
-            };
-            let paired = Self::is_paired(dir, &t);
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&f.name).size(17.0).strong());
-                    ui.label(RichText::new(f.addr.to_string()).monospace().weak());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let label = if paired {
-                            "Conectar"
-                        } else {
-                            "Emparejar y conectar"
-                        };
-                        if ui.button(RichText::new(label).size(16.0)).clicked() {
-                            action = Some((t, !paired));
-                        }
-                        if paired {
-                            ui.label(RichText::new("emparejado").color(GREEN));
-                        }
-                    });
-                });
+            th::card(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                th::hint(ui, icon::KEY, "Ingresar código");
+                th::input(
+                    ui,
+                    icon::KEY,
+                    egui::TextEdit::singleline(&mut self.code)
+                        .hint_text("XXXXX-XXXXX-XXXXX-XXXXX-XXXXXX")
+                        .font(th::mono(18.0)),
+                );
+                th::hint(
+                    ui,
+                    icon::LOCK,
+                    "Se escribe una sola vez. Los guiones y las mayúsculas no importan.",
+                );
             });
         }
 
-        ui.add_space(12.0);
-        ui.label(RichText::new("¿No aparece? Escribí la IP que muestra el host:").size(15.0));
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.manual)
-                    .hint_text("192.168.1.50")
-                    .desired_width(220.0)
-                    .font(egui::TextStyle::Monospace),
-            );
-            let parsed = config::resolve(self.manual.trim());
-            let ok = parsed.is_ok() && !self.manual.trim().is_empty();
-            if ui.add_enabled(ok, egui::Button::new("Conectar")).clicked()
-                && let Ok(a) = parsed
-            {
-                let t = Target {
-                    addr: a,
-                    mdns_key: None,
-                };
-                action = Some((t, !Self::is_paired(dir, &t)));
-            }
+        th::section(
+            ui,
+            icon::LINK,
+            "¿No aparece? Escribí la IP que muestra el host:",
+        );
+        th::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                let parsed = config::resolve(self.manual.trim());
+                let ok = parsed.is_ok() && !self.manual.trim().is_empty();
+                let btn_w = 150.0;
+                let w = (ui.available_width() - btn_w - 12.0).max(120.0);
+                ui.allocate_ui(egui::Vec2::new(w, 40.0), |ui| {
+                    th::input(
+                        ui,
+                        icon::PLUG,
+                        egui::TextEdit::singleline(&mut self.manual)
+                            .hint_text("192.168.1.50")
+                            .font(th::mono(16.0)),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if th::primary_button(ui, icon::ARROW_RIGHT, "Conectar", ok).clicked()
+                        && let Ok(a) = parsed
+                    {
+                        let t = Target {
+                            addr: a,
+                            mdns_key: None,
+                        };
+                        action = Some((t, !Self::is_paired(dir, &t)));
+                    }
+                });
+            });
         });
 
         if let Some((t, needs_pair)) = action {
             if needs_pair {
                 if self.code.trim().is_empty() {
                     self.error = Some(
-                        "Falta el código: escribilo en el recuadro «código» (lo muestra el host en pantalla) y tocá de nuevo."
+                        "Falta el código: escribilo en el recuadro «Ingresar código» (lo muestra el host en pantalla) y tocá de nuevo."
                             .into(),
                     );
                 } else {
@@ -922,8 +985,13 @@ impl ClientUi {
     fn connected_ui(&mut self, ui: &mut egui::Ui, cfg: &Config) {
         let Some(svc) = &self.svc else { return };
         if !svc.is_running() {
-            note(ui, RED, "La captura se detuvo (ver registro).");
-            if ui.button("Volver").clicked() {
+            th::status(
+                ui,
+                Status::Danger,
+                "La captura se detuvo",
+                Some("Mirá el registro abajo para ver el detalle."),
+            );
+            if th::secondary_button(ui, icon::REFRESH, "Volver").clicked() {
                 self.disconnect();
             }
             return;
@@ -934,57 +1002,78 @@ impl ClientUi {
             .map(|d| d.update(&Sample::of(&svc.status), Instant::now()))
             .unwrap_or(Health::Connecting);
         let remote = svc.shared.remote.load(Ordering::Acquire);
-        let target = svc.targets.first().copied();
-        let toggle = &cfg.client.hotkeys.toggle;
-        match &health {
-            Health::Up if remote => banner(ui, RED, "CONTROLANDO EL HOST"),
-            Health::Up => banner(
-                ui,
-                GREEN,
-                &format!(
-                    "Conectado a {}",
-                    target.map(|t| t.to_string()).unwrap_or_default()
-                ),
-            ),
-            Health::Connecting => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(RichText::new("Conectando…").size(18.0));
-                });
-            }
-            Health::Problem(m) => note(ui, AMBER, m),
-        }
-        ui.add_space(12.0);
-        ui.label(RichText::new("Cómo se usa").size(16.0).strong());
+        let target = svc
+            .targets
+            .first()
+            .map(|t| t.to_string())
+            .unwrap_or_default();
         let h = &cfg.client.hotkeys;
-        egui::Grid::new("hotkeys")
-            .num_columns(2)
-            .spacing([16.0, 6.0])
-            .show(ui, |ui| {
-                for (k, what) in [
-                    (toggle.as_str(), "Pasar el teclado y mouse al host / volver"),
-                    (
-                        h.panic.as_str(),
-                        "PÁNICO: soltar todo y volver a esta computadora",
-                    ),
-                    (
-                        h.toggle_mode.as_str(),
-                        "Modo juego (relativo) ↔ escritorio (absoluto)",
-                    ),
-                    (h.pause.as_str(), "Pausa"),
-                ] {
-                    ui.label(RichText::new(k.to_uppercase()).monospace().strong());
-                    ui.label(what);
-                    ui.end_row();
-                }
+        match &health {
+            Health::Up if remote => th::status(
+                ui,
+                Status::Danger,
+                "CONTROLANDO EL HOST",
+                Some(&format!(
+                    "Tu teclado y mouse van a {target}. {} vuelve a esta PC.",
+                    h.toggle.to_uppercase()
+                )),
+            ),
+            Health::Up => th::status(
+                ui,
+                Status::Ok,
+                &format!("Conectado a {target}"),
+                Some(&format!(
+                    "Tocá {} para pasar el teclado y el mouse al host.",
+                    h.toggle.to_uppercase()
+                )),
+            ),
+            Health::Connecting => th::status(ui, Status::Waiting, "Conectando…", None),
+            Health::Problem(m) => th::status(ui, Status::Warn, "Hay un problema", Some(m)),
+        }
+
+        th::card(ui, |ui| {
+            ui.label(
+                RichText::new("Cómo se usa")
+                    .font(th::bold(17.0))
+                    .color(TEXT),
+            );
+            egui::Grid::new("hotkeys")
+                .num_columns(2)
+                .spacing([16.0, 10.0])
+                .show(ui, |ui| {
+                    for (k, what) in [
+                        (
+                            h.toggle.as_str(),
+                            "Pasar el teclado y mouse al host / volver",
+                        ),
+                        (
+                            h.panic.as_str(),
+                            "PÁNICO: soltar todo y volver a esta computadora",
+                        ),
+                        (
+                            h.toggle_mode.as_str(),
+                            "Modo juego (relativo) / escritorio (absoluto)",
+                        ),
+                        (h.pause.as_str(), "Pausa"),
+                    ] {
+                        th::keycap(ui, &k.to_uppercase());
+                        ui.label(RichText::new(what).color(TEXT_2));
+                        ui.end_row();
+                    }
+                });
+        });
+
+        let r = th::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(icon::GAUGE).size(18.0).color(th::CYAN));
+                ui.label(
+                    RichText::new("Sensibilidad del mouse")
+                        .font(th::bold(16.0))
+                        .color(TEXT),
+                );
             });
-        ui.add_space(12.0);
-        let r = ui
-            .horizontal(|ui| {
-                ui.label("Sensibilidad del mouse:");
-                ui.add(egui::Slider::new(&mut self.sens, SENS_MIN..=SENS_MAX).logarithmic(true))
-            })
-            .inner;
+            ui.add(egui::Slider::new(&mut self.sens, SENS_MIN..=SENS_MAX).logarithmic(true))
+        });
         if r.changed() {
             svc.shared.request_sensitivity(self.sens);
             self.sens_sent = Some(Instant::now());
@@ -996,8 +1085,7 @@ impl ClientUi {
             // Changed with the hotkeys: follow it.
             self.sens = svc.shared.sensitivity();
         }
-        ui.add_space(12.0);
-        if ui.button(RichText::new("Desconectar").size(16.0)).clicked() {
+        if th::secondary_button(ui, icon::UNPLUG, "Desconectar").clicked() {
             self.disconnect();
         }
     }
