@@ -559,11 +559,46 @@ impl<C: Connector> TxThread<'_, C> {
                 .retransmits
                 .store(base_retx + st.retransmits, Ordering::Relaxed);
             if let Some(e) = end {
+                // Only on shutdown: a host switch must stay instant, and the
+                // old host times out (and releases everything) anyway.
+                if matches!(e, SessionEnd::Shutdown) {
+                    self.linger(&mut session, cipher, &mut scratch, &mut out);
+                }
                 return e;
             }
             if session.is_timed_out(now) {
                 return SessionEnd::Timeout;
             }
+        }
+    }
+
+    /// After the final BYE: keep retransmitting until the host ACKs it (or
+    /// `LINGER` passes), so a single lost packet doesn't turn a clean
+    /// goodbye into a heartbeat timeout on the host. Only ACKs are
+    /// processed; any other queued command is discarded (the session is
+    /// over).
+    fn linger(
+        &mut self,
+        session: &mut ClientSession,
+        cipher: &dyn PacketCipher,
+        scratch: &mut [u8; MAX_PAYLOAD],
+        out: &mut [u8; MAX_PACKET],
+    ) {
+        const LINGER: Duration = Duration::from_millis(250);
+        let give_up = Instant::now() + LINGER;
+        while session.unacked() > 0 {
+            let now = now_us();
+            let until_retx = Duration::from_micros(session.next_deadline().saturating_sub(now));
+            let left = give_up.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            match self.rx.recv_timeout(until_retx.min(left)) {
+                Ok(TxCmd::Rx(info)) => session.on_rx(info, now_us()),
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            flush(self.sock, cipher, session, now_us(), scratch, out);
         }
     }
 
@@ -976,6 +1011,9 @@ impl<H: HostHandler, A: Acceptor> HostLoop<'_, H, A> {
                 };
                 a.session.on_payload(h.packet_no, &p, now, &mut w);
                 if w.bye {
+                    // ACK the BYE before forgetting the session, so the
+                    // client can stop retransmitting it right away.
+                    self.flush();
                     self.end(EndReason::Bye);
                 }
             }
