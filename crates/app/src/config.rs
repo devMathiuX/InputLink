@@ -60,6 +60,9 @@ pub struct HostCfg {
     pub timeout_ms: u64,
     /// Announce via mDNS.
     pub mdns: bool,
+    /// Create virtual gamepads for the client's joysticks (Windows needs
+    /// the ViGEmBus driver; not available on macOS).
+    pub gamepad: bool,
 }
 
 impl Default for HostCfg {
@@ -70,6 +73,7 @@ impl Default for HostCfg {
             screen: None,
             timeout_ms: 350,
             mdns: true,
+            gamepad: true,
         }
     }
 }
@@ -137,6 +141,8 @@ pub struct ClientCfg {
     pub lock_cursor: bool,
     /// Linux: explicit `/dev/input/...` paths. Empty = auto.
     pub devices: Vec<String>,
+    /// Send this machine's joysticks to the host while controlling it.
+    pub gamepad: bool,
     /// Hotkeys.
     pub hotkeys: Hotkeys,
     /// Edge switching (absolute mode).
@@ -153,6 +159,7 @@ impl Default for ClientCfg {
             coalesce_us: 0,
             lock_cursor: true,
             devices: Vec::new(),
+            gamepad: true,
             hotkeys: Hotkeys::default(),
             screens: Screens::default(),
         }

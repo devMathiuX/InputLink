@@ -16,6 +16,7 @@ name = "pc-gamer"
 # screen = [2560, 1440]      # solo para modo absoluto (Linux no puede detectarla)
 timeout_ms = 350             # sin paquetes del cliente => suelta todas las teclas
 mdns = true                  # anunciarse en la LAN
+gamepad = true               # crear joysticks virtuales (Windows: requiere ViGEmBus; Mac: no)
 
 # -------------------------------------------------------------- CLIENTE ---
 [client]
@@ -25,6 +26,7 @@ sensitivity_step = 0.1
 coalesce_us = 0              # 0 = cada evento; 1000 recomendado en Wi-Fi
 lock_cursor = true           # confina y oculta el cursor local mientras controla
 devices = []                 # Linux: rutas explícitas (/dev/input/by-id/...); vacío = auto
+gamepad = true               # mandar los joysticks de este equipo al host mientras lo controlás
 
 [[client.hosts]]
 name = "pc-gamer"

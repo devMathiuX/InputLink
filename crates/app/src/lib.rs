@@ -19,6 +19,7 @@ pub mod linux_perms;
 pub mod logbuf;
 pub mod mdns;
 pub mod netinfo;
+pub mod pads;
 pub mod run;
 pub mod service;
 pub mod trust;

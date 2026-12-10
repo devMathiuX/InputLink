@@ -9,6 +9,9 @@ Compartí el teclado y el mouse de una máquina (**cliente**) con otras
 * Movimiento **relativo y crudo** (sin aceleración, sensibilidad lineal
   0,1–10 con residuo sub-píxel), rueda de alta resolución, botones 1–5 y
   scancodes físicos.
+* **Joystick remoto**: si el cliente tiene un mando (Xbox, PlayStation, Switch
+  u otro compatible), el host lo ve como un **mando de Xbox 360** mientras lo
+  controlás. Ver [Joystick](#joystick).
 * UDP propio: el movimiento no se retransmite (siempre gana el dato más nuevo),
   y teclas y botones van por un canal confiable y ordenado. Heartbeat: si se
   corta, el host suelta todo en menos de 350 ms.
@@ -234,6 +237,28 @@ inputlink discover                       # lista los hosts de la LAN
 
 Con `Ctrl+Alt+Espacio` pasás el control al host, y con el mismo atajo volvés.
 Si no hay conexión durante más de 1 s, el control vuelve solo al equipo local.
+
+### Joystick
+
+Enchufá el joystick en el **cliente**. Mientras controlás el host, el host lo
+ve como un mando de Xbox 360 (hasta 4 a la vez), que es lo que entienden casi
+todos los juegos de PC. Cuando volvés al equipo local, el mando vuelve a
+funcionar ahí y en el host queda suelto (sin botones apretados).
+
+| Sistema | Cliente (leer el joystick) | Host (mando virtual) |
+|---|---|---|
+| Linux | sí, sin instalar nada | sí, sin instalar nada (uinput) |
+| Windows | mandos XInput (Xbox y compatibles). Los de PlayStation/Switch necesitan Steam o DS4Windows | sí, con el driver gratuito [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases/latest), que se instala una vez |
+| macOS | sí | **no**: macOS no permite crear un mando virtual |
+
+* En la app: el cliente muestra los joysticks que encontró y un interruptor
+  para mandarlos o no. El host avisa si le falta ViGEmBus, con el botón para
+  descargarlo.
+* En Linux, mientras controlás el host, el joystick deja de llegar a los
+  juegos del cliente (igual que el teclado y el mouse).
+* Los dos equipos tienen que tener la versión 0.4 o más nueva.
+* Se desactiva con `gamepad = false` en `[client]` o en `[host]`.
+* La vibración no se transmite (todavía).
 
 ### Atajos por defecto
 

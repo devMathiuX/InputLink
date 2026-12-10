@@ -18,9 +18,11 @@
 
 mod capture;
 mod inject;
+mod pads;
 
 pub use capture::WinCapture;
 pub use inject::WinInjector;
+pub use pads::{VIGEM_HINT, VigemPads, XInputPads};
 
 use crate::priority::Boost;
 use windows::Win32::Media::timeBeginPeriod;

@@ -15,9 +15,11 @@
 mod capture;
 mod ffi;
 mod inject;
+mod pads;
 
 pub use capture::MacCapture;
 pub use inject::MacInjector;
+pub use pads::GilrsPads;
 
 use crate::priority::Boost;
 

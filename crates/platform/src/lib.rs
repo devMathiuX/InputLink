@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use inputlink_core::{InputEvent, KeyCode, MouseButton};
 
 pub mod emergency;
+pub mod gamepad;
 pub mod priority;
 pub mod synthetic;
 

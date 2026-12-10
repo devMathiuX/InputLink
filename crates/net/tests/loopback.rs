@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use inputlink_core::{KeyCode, ReliableEvent};
+use inputlink_core::{KeyCode, PadButton, PadState, ReliableEvent};
 use inputlink_net::link::HostStatus;
 use inputlink_net::{
     ClientLink, ClientOptions, EndReason, HostHandler, HostOptions, HostSink, NullAcceptor,
@@ -21,6 +21,7 @@ struct Log {
     rel: Vec<ReliableEvent>,
     starts: u32,
     ends: Vec<EndReason>,
+    last_pad: Option<(u8, PadState)>,
 }
 
 #[derive(Clone, Default)]
@@ -38,6 +39,9 @@ impl HostSink for Shared {
     }
     fn reliable(&mut self, ev: ReliableEvent) {
         self.0.lock().unwrap().rel.push(ev);
+    }
+    fn pad(&mut self, slot: u8, state: PadState) {
+        self.0.lock().unwrap().last_pad = Some((slot, state));
     }
 }
 
@@ -348,4 +352,63 @@ fn switch_between_two_hosts() {
         s.store(true, Ordering::Release);
         h.join().unwrap();
     }
+}
+
+#[test]
+fn lossy_link_converges_pad_state_and_delivers_edges() {
+    let log = Shared::default();
+    let (addr, stop, h) = spawn_host(log.clone());
+    let proxy = spawn_proxy(addr, 5, 3); // 20% loss + reordering
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let link = ClientLink::start(
+        sock,
+        vec![proxy],
+        NullConnector,
+        ClientOptions::default(),
+        None,
+    )
+    .unwrap();
+    let tx = link.sender();
+    while !link.status().is_connected() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut st = PadState::NEUTRAL;
+    for i in 0..300i16 {
+        st.lx = i * 100;
+        st.lt = (i % 256) as u8;
+        let down = i % 2 == 0;
+        st.set(PadButton::A, down);
+        tx.send(TxCmd::Pad(1, Some(st))).unwrap();
+        let ev = if down {
+            ReliableEvent::PadDown(1, PadButton::A)
+        } else {
+            ReliableEvent::PadUp(1, PadButton::A)
+        };
+        tx.send(TxCmd::Reliable(ev)).unwrap();
+        if i % 20 == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    // Heartbeats/tail packets repair the last state even if it was lost.
+    for _ in 0..200 {
+        std::thread::sleep(Duration::from_millis(10));
+        let l = log.0.lock().unwrap();
+        if l.rel.len() >= 300 && l.last_pad == Some((1, st)) {
+            break;
+        }
+    }
+    link.shutdown();
+    std::thread::sleep(Duration::from_millis(50));
+    stop.store(true, Ordering::Release);
+    h.join().unwrap();
+    let l = log.0.lock().unwrap();
+    assert_eq!(l.last_pad, Some((1, st)), "latest pad state wins");
+    let edges: Vec<_> = l
+        .rel
+        .iter()
+        .filter(|e| matches!(e, ReliableEvent::PadDown(..) | ReliableEvent::PadUp(..)))
+        .collect();
+    assert_eq!(edges.len(), 300, "every edge, once, in order");
+    assert!(matches!(edges[0], ReliableEvent::PadDown(1, PadButton::A)));
+    assert!(matches!(edges[299], ReliableEvent::PadUp(1, PadButton::A)));
 }

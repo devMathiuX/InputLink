@@ -5,6 +5,8 @@
 
 use core::fmt;
 
+use crate::gamepad::PadButton;
+
 /// Physical key identifier, layout independent.
 ///
 /// * bit 15 = 0 → HID usage on the *Keyboard/Keypad* page (0x07), e.g. `0x04` = A.
@@ -191,6 +193,13 @@ pub enum ReliableEvent {
     SetMode(MouseMode),
     /// Graceful disconnect.
     Bye,
+    /// Gamepad button pressed: `(pad slot 0..MAX_PADS, button)`.
+    PadDown(u8, PadButton),
+    /// Gamepad button released.
+    PadUp(u8, PadButton),
+    /// The client's pad in this slot was unplugged: the host removes its
+    /// virtual controller.
+    PadRemove(u8),
 }
 
 impl ReliableEvent {

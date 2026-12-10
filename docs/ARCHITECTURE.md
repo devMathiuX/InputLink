@@ -212,7 +212,47 @@ eso los `cargo check --target` cruzados desde Linux usan `--no-default-features`
 * Hilos calientes sin `unwrap`/`expect`/indexado que pueda paniquear: errores
   se cuentan y se loguean fuera de la ruta crítica.
 
-### 3.9 GUI y "listo para usar"
+### 3.9 Joystick remoto
+
+* **Modelo único: mando de Xbox 360 (XInput).** El cliente normaliza
+  cualquier joystick a 15 botones (bits `XINPUT_GAMEPAD_*`), 2 gatillos
+  0–255 y 2 sticks −32768..32767 con **Y positivo = arriba**. El host crea un
+  mando Xbox 360 virtual: es lo que soportan casi todos los juegos de PC.
+* **Lectura (cliente), hilo propio `inputlink-pads`** fuera de la ruta del
+  teclado/mouse: Linux evdev (mismos permisos que la captura; `EVIOCGRAB`
+  mientras se controla el host; Sony/Nintendo reportan los botones por
+  posición y `xpad` por etiqueta, se distingue por vendor id), Windows
+  `XInputGetState` cada 1 ms (los slots vacíos se consultan cada 2 s porque
+  esa llamada es lenta), macOS `gilrs` (IOKit + base de mapeos de SDL; única
+  dependencia nueva del lado cliente, solo para macOS).
+* **Virtual (host):** Linux uinput con los ids de un Xbox 360 (`045e:028e`) y
+  los mismos códigos que el driver `xpad`; Windows **ViGEmBus** vía
+  `vigem-client` (Rust puro, MIT). Windows no tiene una API propia para crear
+  un dispositivo XInput, así que hace falta ese driver; sin él el host sigue
+  andando con teclado y mouse y la GUI ofrece descargarlo. **macOS: no hay
+  host de joystick** (no hay API pública para crear un mando virtual sin un
+  driver de sistema firmado).
+* **Transporte, dos caminos a la vez:**
+  - *estado completo* (12 B por mando) en **todos los paquetes** mientras el
+    mando existe, como la posición absoluta: si se pierde un paquete, el
+    siguiente (o el heartbeat, o el paquete "cola") lo corrige. El host
+    descarta estados de paquetes más viejos que el último aplicado;
+  - *flancos de botones* por el canal confiable (`PAD_DOWN/UP`), así un toque
+    rápido no se pierde aunque se pierda el paquete. Dentro de un paquete el
+    host aplica primero el estado y después los confiables; el último flanco
+    del lote siempre coincide con el estado, así que no hay contradicción.
+* **El cliente solo manda mientras controla el host.** Al volver a local
+  manda "todo suelto y centrado" (y el host lo hace solo con LEAVE, timeout
+  o cierre). El hilo TX guarda el último estado de cada mando y lo vuelve a
+  cargar en cada sesión nueva (reconexión).
+* **Ciclo de vida del mando virtual:** se crea con el primer dato de ese slot;
+  se quita con `PAD_REMOVE` (desenchufaron el mando en el cliente), con BYE
+  o al cerrar el host. Tras un timeout de red queda enchufado y centrado,
+  para que el juego no "pierda" al jugador si la conexión vuelve.
+* No implementado: vibración (host → cliente), sensores de movimiento,
+  touchpad, mando de PlayStation virtual.
+
+### 3.10 GUI y "listo para usar"
 
 * **`service.rs`**: `HostService` y `ClientService` arrancan los mismos hilos
   que la CLI (captura, red, inyección) y exponen solo estado compartido con
@@ -275,7 +315,8 @@ DATA: `header(12) ‖ AEAD(payload) ‖ tag(16)`.
 | +0 | 5 + 4n | `first_rseq: u32`, `count: u8`, `n × evento(4)` | `flags & 0x10` RELIABLE |
 | +0 | 8 | `ping_t: u64` (µs, reloj del emisor) | `flags & 0x20` PING |
 | +0 | 8 | `pong_t: u64` (eco del ping) | `flags & 0x40` PONG |
-| — | — | reservado | `flags & 0x80` debe ser 0 |
+| +0 | 1 | `ext` (bits de extensión; los no definidos deben ser 0) | `flags & 0x80` EXT |
+| +0 | 1 + 12n | `mask: u8` (slots 0–3) + por cada bit: `buttons u16, lt u8, rt u8, lx, ly, rx, ry i16` | `ext & 0x01` PADS |
 
 Las secciones aparecen en ese orden fijo. El host procesa **movimiento → rueda →
 confiables**.
@@ -284,9 +325,9 @@ confiables**.
 
 | Byte | Campo |
 |---|---|
-| 0 | `kind`: `0x01` KEY_DOWN, `0x02` KEY_UP, `0x03` BTN_DOWN, `0x04` BTN_UP, `0x05` RELEASE_ALL, `0x06` ENTER, `0x07` LEAVE, `0x08` SET_MODE, `0x09` BYE |
-| 1 | `arg` (u8): botón (1=izq, 2=der, 3=medio, 4=atrás, 5=adelante, 6–8 extra) o modo (0=relativo, 1=absoluto) |
-| 2–3 | `code` (u16): `KeyCode` — bit 15 = 0 → usage HID página 0x07 (teclado); bit 15 = 1 → usage HID página 0x0C (consumer: multimedia) |
+| 0 | `kind`: `0x01` KEY_DOWN, `0x02` KEY_UP, `0x03` BTN_DOWN, `0x04` BTN_UP, `0x05` RELEASE_ALL, `0x06` ENTER, `0x07` LEAVE, `0x08` SET_MODE, `0x09` BYE, `0x0A` PAD_DOWN, `0x0B` PAD_UP, `0x0C` PAD_REMOVE |
+| 1 | `arg` (u8): botón (1=izq, 2=der, 3=medio, 4=atrás, 5=adelante, 6–8 extra), modo (0=relativo, 1=absoluto) o slot de joystick (0–3) |
+| 2–3 | `code` (u16): `KeyCode` — bit 15 = 0 → usage HID página 0x07 (teclado); bit 15 = 1 → usage HID página 0x0C (consumer: multimedia). En PAD_DOWN/UP: el bit XInput del botón (`XINPUT_GAMEPAD_*`) |
 
 ### 4.4 Tamaños típicos (UDP payload)
 
@@ -308,7 +349,11 @@ cliente                                         host
 ```
 
 Tamaños: HS1 4+32+16 = 52 B, HS2 4+32+48+(5+nombre)+16, HS3 4+48+(nombre)+16.
-`HostInfo` (payload cifrado de HS2): `screen_w: u16, screen_h: u16, name_len: u8, name[≤32]`.
+`HostInfo` (payload cifrado de HS2): `screen_w: u16, screen_h: u16, name_len: u8, name[≤32], caps: u8`.
+`caps` (desde 0.4; los hosts viejos no lo mandan y los clientes viejos no lo
+leen): `0x01` GAMEPAD = el host puede crear joysticks virtuales. Sin ese bit
+el cliente no manda nada de joystick, así un host viejo nunca recibe la
+sección EXT que no entiende.
 Nombre del cliente (HS3): UTF-8 ≤ 32 B. HS1 se retransmite cada 200 ms; el host
 responde a un HS1 repetido con el mismo HS2 cacheado (no rompe el estado).
 
