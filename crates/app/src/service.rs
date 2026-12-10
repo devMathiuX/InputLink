@@ -12,13 +12,14 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use inputlink_core::codec::HostInfo;
+use inputlink_core::codec::{HostInfo, caps};
 use inputlink_net::link::HostStatus;
 use inputlink_net::noise::{HostKey, PubKey, Reject, fingerprint};
 use inputlink_net::{
     Acceptor, ClientLink, ClientOptions, Connector, HostOptions, LinkStatus, NoiseAcceptor,
     NoiseConnector, NullAcceptor, NullConnector, PairingCode, Timing,
 };
+use inputlink_platform::gamepad::PadInjector;
 use inputlink_platform::synthetic::NullInjector;
 use inputlink_platform::{BackendOptions, CaptureControl, InputInjector};
 use tracing::{error, info, warn};
@@ -50,6 +51,17 @@ pub enum HostSecurity {
     },
 }
 
+/// Can this host create virtual joysticks?
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PadSupport {
+    /// Yes (Xbox 360 pad).
+    Ready,
+    /// Turned off in the config (`host.gamepad = false`) or dry run.
+    Off,
+    /// Not possible here: what failed and how to fix it (may be empty).
+    Missing(String, &'static str),
+}
+
 /// What the host should show to the user.
 #[derive(Clone, Debug)]
 pub struct HostView {
@@ -69,6 +81,8 @@ pub struct HostView {
     pub firewall: firewall::Status,
     /// Announced over mDNS.
     pub mdns: bool,
+    /// Virtual joystick support.
+    pub pads: PadSupport,
 }
 
 /// A running host.
@@ -132,6 +146,18 @@ impl HostService {
             }
         };
         let (w, h) = inj.screen_size();
+        let (pads, pad_support): (Option<Box<dyn PadInjector + Send>>, PadSupport) = match backend {
+            HostBackend::Native if cfg.host.gamepad => {
+                match inputlink_platform::gamepad::native_pad_injector() {
+                    Ok(p) => (Some(p), PadSupport::Ready),
+                    Err(e) => {
+                        warn!("joystick remoto no disponible: {e}");
+                        (None, PadSupport::Missing(e.message, e.hint))
+                    }
+                }
+            }
+            _ => (None, PadSupport::Off),
+        };
         let mut view = HostView {
             listen: addr,
             addrs: netinfo::host_addresses(addr),
@@ -141,6 +167,7 @@ impl HostService {
             clients: Vec::new(),
             firewall: fw,
             mdns: false,
+            pads: pad_support,
         };
 
         let mut mdns_handle = None;
@@ -179,7 +206,8 @@ impl HostService {
                         Err(e) => warn!("mDNS no disponible: {e}"),
                     }
                 }
-                let info_ = HostInfo::new(w, h, &cfg.host.name);
+                let host_caps = if pads.is_some() { caps::GAMEPAD } else { 0 };
+                let info_ = HostInfo::new(w, h, &cfg.host.name).with_caps(host_caps);
                 let mut acc = NoiseAcceptor::new(id, &code, info_, authorized);
                 if let Some(win) = pair_for {
                     view.pairing_until = Some(Instant::now() + win);
@@ -228,6 +256,9 @@ impl HostService {
         let stop = Arc::new(AtomicBool::new(false));
         let status = Arc::new(HostStatus::default());
         let mut side = HostSide::new(inj);
+        if let Some(p) = pads {
+            side = side.with_pads(p);
+        }
         let shared = side.shared();
         let thread = {
             let (stop, st) = (Arc::clone(&stop), Arc::clone(&status));
@@ -377,6 +408,7 @@ pub struct ClientService {
     ctl: Arc<CaptureControl>,
     link: Option<ClientLink>,
     capture: Option<JoinHandle<Result<(), String>>>,
+    pads: Option<JoinHandle<()>>,
     /// Link status (for diagnosis).
     pub status: Arc<LinkStatus>,
     /// Pipeline state for a UI.
@@ -426,6 +458,19 @@ impl ClientService {
             Arc::clone(&status),
         )?;
         let shared = pipeline.shared();
+        shared
+            .pads_enabled
+            .store(cfg.client.gamepad, Ordering::Release);
+        let pads = {
+            let (tx, ctl, sh) = (link.sender(), Arc::clone(&ctl), Arc::clone(&shared));
+            let init = Arc::clone(&init);
+            std::thread::Builder::new()
+                .name("inputlink-pads".into())
+                .spawn(move || {
+                    init("pads");
+                    crate::pads::run(tx, ctl, sh);
+                })?
+        };
         let capture = std::thread::Builder::new()
             .name("inputlink-capture".into())
             .spawn(move || {
@@ -443,6 +488,7 @@ impl ClientService {
             ctl,
             link: Some(link),
             capture: Some(capture),
+            pads: Some(pads),
             status,
             shared,
             targets,
@@ -469,10 +515,17 @@ impl ClientService {
                 .map_err(Into::into),
             None => Ok(()),
         };
+        self.join_pads();
         if let Some(l) = self.link.take() {
             l.shutdown();
         }
         r
+    }
+
+    fn join_pads(&mut self) {
+        if let Some(t) = self.pads.take() {
+            let _ = t.join();
+        }
     }
 
     /// Block until capture ends (signal), then clean up.
@@ -481,6 +534,8 @@ impl ClientService {
             let r = t
                 .join()
                 .map_err(|_| -> AnyError { "el hilo de captura terminó con pánico".into() })?;
+            self.ctl.stop();
+            self.join_pads();
             if let Some(l) = self.link.take() {
                 l.shutdown();
             }

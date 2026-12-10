@@ -22,7 +22,7 @@ use crate::logbuf::LogBuffer;
 use crate::mdns::{self, Found};
 use crate::netinfo;
 use crate::run::{AnyError, HostBackend, Target};
-use crate::service::{self, ClientService, HostSecurity, HostService};
+use crate::service::{self, ClientService, HostSecurity, HostService, PadSupport};
 use crate::trust;
 
 const REFRESH: Duration = Duration::from_millis(250);
@@ -611,6 +611,67 @@ impl HostUi {
             return back;
         }
 
+        // Remote joystick.
+        let mut retry = false;
+        let live = sh.pads.load(Ordering::Acquire).count_ones();
+        match &v.pads {
+            PadSupport::Ready => {
+                th::card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(icon::DEVICES).size(18.0).color(th::CYAN));
+                        ui.label(RichText::new("Joystick").font(th::bold(16.0)).color(TEXT));
+                    });
+                    if live > 0 {
+                        let what = if live == 1 {
+                            "1 joystick del cliente conectado".to_owned()
+                        } else {
+                            format!("{live} joysticks del cliente conectados")
+                        };
+                        th::chip(ui, icon::DEVICES, &what, true);
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "Si el cliente tiene un joystick, este equipo lo ve como un mando de Xbox 360 mientras lo controla.",
+                            )
+                            .color(TEXT_2),
+                        );
+                    }
+                });
+            }
+            PadSupport::Missing(msg, hint) => {
+                note(
+                    ui,
+                    AMBER,
+                    &format!("El joystick remoto no funciona en este equipo: {msg}."),
+                );
+                if hint.contains("ViGEmBus") {
+                    th::hint(
+                        ui,
+                        icon::INFO,
+                        "Es un driver gratuito que crea el mando virtual. Instalalo una vez y tocá «Reintentar».",
+                    );
+                    ui.horizontal(|ui| {
+                        if th::primary_button(ui, icon::LINK, "Descargar ViGEmBus", true).clicked()
+                        {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                inputlink_platform::gamepad::VIGEM_URL,
+                            ));
+                        }
+                        if th::secondary_button(ui, icon::REFRESH, "Reintentar").clicked() {
+                            retry = true;
+                        }
+                    });
+                } else if !hint.is_empty() {
+                    th::hint(ui, icon::INFO, hint);
+                }
+            }
+            PadSupport::Off => {}
+        }
+        if retry {
+            self.restart(cfg, dir, None, false);
+            return back;
+        }
+
         // Firewall.
         if let firewall::Status::NeedsAdmin(_) = &v.firewall {
             note(
@@ -1085,10 +1146,57 @@ impl ClientUi {
             // Changed with the hotkeys: follow it.
             self.sens = svc.shared.sensitivity();
         }
+        pads_card(ui, svc, matches!(health, Health::Up));
         if th::secondary_button(ui, icon::UNPLUG, "Desconectar").clicked() {
             self.disconnect();
         }
     }
+}
+
+/// Client: detected joysticks and the "send it to the host" switch.
+fn pads_card(ui: &mut egui::Ui, svc: &ClientService, up: bool) {
+    let sh = &svc.shared;
+    let names = sh.pads.lock().map(|g| g.clone()).unwrap_or_default();
+    let error = sh.pad_error.lock().ok().and_then(|g| g.clone());
+    let host_ok =
+        svc.status.host_caps.load(Ordering::Acquire) & inputlink_core::codec::caps::GAMEPAD != 0;
+    th::card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(icon::DEVICES).size(18.0).color(th::CYAN));
+            ui.label(RichText::new("Joystick").font(th::bold(16.0)).color(TEXT));
+        });
+        if let Some(e) = &error {
+            ui.label(
+                RichText::new(format!("No se pueden leer joysticks en este equipo: {e}"))
+                    .color(TEXT_3),
+            );
+            return;
+        }
+        if names.is_empty() {
+            ui.label(
+                RichText::new("No hay ningún joystick conectado. Enchufalo y aparece acá solo.")
+                    .color(TEXT_3),
+            );
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::Vec2::new(10.0, 10.0);
+                for n in &names {
+                    th::chip(ui, icon::DEVICES, n, true);
+                }
+            });
+        }
+        let mut on = sh.pads_enabled.load(Ordering::Acquire);
+        if th::switch(ui, &mut on, "Mandarlo al host mientras lo controlás").changed() {
+            sh.pads_enabled.store(on, Ordering::Release);
+        }
+        if up && on && !host_ok {
+            note(
+                ui,
+                AMBER,
+                "El host no puede recibir el joystick: actualizalo a esta misma versión de InputLink. Si es Windows, tiene que tener instalado ViGEmBus; en Mac no se puede.",
+            );
+        }
+    });
 }
 
 fn r_eq(a: f64, b: f64) -> bool {

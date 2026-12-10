@@ -50,6 +50,12 @@ pub struct ClientShared {
     pub sensitivity: AtomicU64,
     /// Sensitivity requested by the UI (`f64` bits, NaN = none).
     pub sensitivity_request: AtomicU64,
+    /// Forward local joysticks while controlling the host (UI switch).
+    pub pads_enabled: AtomicBool,
+    /// Names of the joysticks detected on this machine.
+    pub pads: std::sync::Mutex<Vec<String>>,
+    /// Why joysticks cannot be read here, if so.
+    pub pad_error: std::sync::Mutex<Option<String>>,
 }
 
 impl Default for ClientShared {
@@ -60,6 +66,9 @@ impl Default for ClientShared {
             mode: AtomicU8::new(0),
             sensitivity: AtomicU64::new(1f64.to_bits()),
             sensitivity_request: AtomicU64::new(f64::NAN.to_bits()),
+            pads_enabled: AtomicBool::new(true),
+            pads: std::sync::Mutex::new(Vec::new()),
+            pad_error: std::sync::Mutex::new(None),
         }
     }
 }

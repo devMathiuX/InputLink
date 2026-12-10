@@ -8,9 +8,11 @@
 
 mod capture;
 mod inject;
+mod pads;
 
 pub use capture::EvdevCapture;
 pub use inject::UinputInjector;
+pub use pads::{EvdevPads, UinputPads};
 
 /// Name prefix of our virtual devices (the capture side skips them).
 pub const VIRTUAL_PREFIX: &str = "InputLink";

@@ -28,10 +28,20 @@ windows = { version = "0.62", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_XboxController",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# Virtual Xbox 360 pads through the ViGEmBus driver (pure Rust, MIT). Windows
+# has no built-in API to create an XInput device.
+vigem-client = "0.1.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics = { version = "0.25", features = ["highsierra"] }
 # CFRunLoop, CFDictionary/CFNumber for IOHIDManager matching (same family as core-graphics).
 core-foundation = "0.10"
+# Gamepad reading on macOS (IOKit HID + SDL mapping database). Only on macOS:
+# Linux reads pads with evdev and Windows with XInput (no extra crates).
+# (default features: its `wgi` feature only matters on Windows, but gilrs
+# refuses to build without one.)
+gilrs = "0.11"

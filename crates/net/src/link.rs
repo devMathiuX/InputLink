@@ -13,11 +13,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
-use inputlink_core::ReliableEvent;
 use inputlink_core::clock::{now_ns, now_us};
+use inputlink_core::codec::caps;
 use inputlink_core::codec::{
     CodecError, Header, MAX_PACKET, MAX_PAYLOAD, PayloadIn, PayloadOut, RECV_BUF, kind,
 };
+use inputlink_core::{MAX_PADS, PadState, ReliableEvent};
 
 use crate::crypto::{CryptoError, PacketCipher};
 use crate::handshake::{Acceptor, Connector, HandshakeIo, HsOutcome};
@@ -125,6 +126,10 @@ pub enum TxCmd {
     Abs(u16, u16),
     /// Reliable event.
     Reliable(ReliableEvent),
+    /// Latest state of gamepad slot `n` (`None` = unplugged). Kept across
+    /// reconnections and sent in every packet while present; dropped if the
+    /// host does not advertise [`caps::GAMEPAD`].
+    Pad(u8, Option<PadState>),
     /// From the RX thread.
     Rx(RxInfo),
     /// Switch to host index `n` (ends the current session with BYE).
@@ -158,6 +163,8 @@ pub struct LinkStatus {
     pub host_index: AtomicU8,
     /// Host screen `(w << 16) | h`, 0 = unknown.
     pub host_screen: AtomicU32,
+    /// Capability bits of the current host ([`caps`]).
+    pub host_caps: AtomicU8,
     /// Got at least one authenticated packet from the peer in this session.
     pub alive: AtomicBool,
     /// Smoothed RTT (µs).
@@ -292,6 +299,8 @@ impl ClientLink {
                             slot: &slot,
                             current: 0,
                             session_id: 0,
+                            pads: [None; MAX_PADS],
+                            pads_ok: false,
                         };
                         t.run();
                         status.state.store(state::STOPPED, Ordering::Release);
@@ -371,9 +380,24 @@ struct TxThread<'a, C: Connector> {
     slot: &'a CipherSlot,
     current: usize,
     session_id: u16,
+    /// Latest gamepad states (survive reconnections).
+    pads: [Option<PadState>; MAX_PADS],
+    /// The current host understands gamepad data.
+    pads_ok: bool,
 }
 
 impl<C: Connector> TxThread<'_, C> {
+    /// Remember a pad state while offline; `true` if `cmd` was one.
+    fn keep_pad(&mut self, cmd: &TxCmd) -> bool {
+        if let TxCmd::Pad(n, st) = *cmd {
+            if let Some(slot) = self.pads.get_mut(usize::from(n)) {
+                *slot = st;
+            }
+            return true;
+        }
+        false
+    }
+
     fn run(&mut self) {
         let mut backoff = self.opts.backoff_min;
         loop {
@@ -428,6 +452,10 @@ impl<C: Connector> TxThread<'_, C> {
                 *g = Some(Arc::clone(&conn.cipher));
             }
             self.slot.generation.fetch_add(1, Ordering::AcqRel);
+            // No HostInfo = Null connector (tests/bench, same build): all caps.
+            let host_caps = conn.host.map_or(u8::MAX, |h| h.caps);
+            self.pads_ok = host_caps & caps::GAMEPAD != 0;
+            self.status.host_caps.store(host_caps, Ordering::Release);
             if let Some(h) = conn.host {
                 self.status.host_screen.store(
                     (u32::from(h.screen_w) << 16) | u32::from(h.screen_h),
@@ -454,6 +482,9 @@ impl<C: Connector> TxThread<'_, C> {
 
     fn drain_stale(&mut self) {
         while let Ok(cmd) = self.rx.try_recv() {
+            if self.keep_pad(&cmd) {
+                continue;
+            }
             match cmd {
                 TxCmd::SetCoalesce(us) => self.opts.timing.coalesce_us = u64::from(us),
                 TxCmd::Shutdown => {
@@ -481,8 +512,10 @@ impl<C: Connector> TxThread<'_, C> {
                 }
                 Ok(TxCmd::SelectHost(n)) => return Some(SessionEnd::SwitchHost(n)),
                 Ok(TxCmd::SetCoalesce(us)) => self.opts.timing.coalesce_us = u64::from(us),
-                Ok(_) => {
-                    self.status.dropped_offline.fetch_add(1, Ordering::Relaxed);
+                Ok(cmd) => {
+                    if !self.keep_pad(&cmd) {
+                        self.status.dropped_offline.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -491,6 +524,13 @@ impl<C: Connector> TxThread<'_, C> {
 
     fn session(&mut self, cipher: &dyn PacketCipher) -> SessionEnd {
         let mut session = ClientSession::new(self.session_id, self.opts.timing, now_us());
+        if self.pads_ok {
+            for (n, st) in self.pads.iter().enumerate() {
+                if st.is_some() {
+                    session.on_pad(n as u8, *st);
+                }
+            }
+        }
         let mut scratch = [0u8; MAX_PAYLOAD];
         let mut out = [0u8; MAX_PACKET];
         let base_packets = self.status.packets_sent.load(Ordering::Relaxed);
@@ -615,8 +655,10 @@ impl<C: Connector> TxThread<'_, C> {
         scratch: &mut [u8; MAX_PAYLOAD],
         out: &mut [u8; MAX_PACKET],
     ) -> Option<SessionEnd> {
-        if matches!(cmd, TxCmd::Motion(..) | TxCmd::Wheel(..) | TxCmd::Abs(..))
-            && session.has_unsent_reliable()
+        if matches!(
+            cmd,
+            TxCmd::Motion(..) | TxCmd::Wheel(..) | TxCmd::Abs(..) | TxCmd::Pad(..)
+        ) && session.has_unsent_reliable()
         {
             flush(self.sock, cipher, session, now, scratch, out);
         }
@@ -629,6 +671,15 @@ impl<C: Connector> TxThread<'_, C> {
             TxCmd::Motion(dx, dy) => session.on_motion(dx, dy),
             TxCmd::Wheel(v, h) => session.on_wheel(v, h),
             TxCmd::Abs(x, y) => session.on_abs(x, y),
+            TxCmd::Pad(n, st) => {
+                self.keep_pad(&cmd);
+                if self.pads_ok {
+                    session.on_pad(n, st);
+                }
+            }
+            TxCmd::Reliable(
+                ReliableEvent::PadDown(..) | ReliableEvent::PadUp(..) | ReliableEvent::PadRemove(_),
+            ) if !self.pads_ok => {}
             TxCmd::Reliable(ev) => {
                 if session.push_reliable(ev).is_err() {
                     self.status.queue_overflow.fetch_add(1, Ordering::Relaxed);
@@ -814,6 +865,10 @@ impl<H: HostHandler> HostSink for ByeWatch<'_, H> {
     #[inline]
     fn wheel(&mut self, v: i32, h: i32) {
         self.inner.wheel(v, h);
+    }
+    #[inline]
+    fn pad(&mut self, slot: u8, state: PadState) {
+        self.inner.pad(slot, state);
     }
     #[inline]
     fn reliable(&mut self, ev: ReliableEvent) {

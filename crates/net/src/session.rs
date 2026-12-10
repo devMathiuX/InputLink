@@ -6,8 +6,8 @@
 //! * [`HostSession`]: reliable in-order delivery, cumulative-motion diffing,
 //!   out-of-order motion rejection, ACK/PONG generation, liveness.
 
-use inputlink_core::ReliableEvent;
-use inputlink_core::codec::{Header, MAX_RELIABLE, PayloadIn, PayloadOut, kind};
+use inputlink_core::codec::{Header, MAX_RELIABLE, Pads, PayloadIn, PayloadOut, kind};
+use inputlink_core::{PadState, ReliableEvent};
 
 /// `a - b` in serial-number arithmetic (wrapping u32).
 #[inline]
@@ -103,6 +103,9 @@ pub struct ClientSession {
     /// One redundant "tail" packet after a motion burst repairs a lost last
     /// motion packet within ~RTO instead of at the next heartbeat.
     tail_due: Option<u64>,
+    /// Latest gamepad states; carried in every packet while present.
+    pads: Pads,
+    pads_dirty: bool,
 
     queue: [ReliableEvent; QUEUE_CAP],
     qlen: usize,
@@ -133,6 +136,8 @@ impl ClientSession {
             abs_used: false,
             last_motion_tx: 0,
             tail_due: None,
+            pads: Pads::default(),
+            pads_dirty: false,
             queue: [ReliableEvent::ReleaseAll; QUEUE_CAP],
             qlen: 0,
             first_seq: 1,
@@ -195,6 +200,32 @@ impl ClientSession {
         self.abs_used = true;
     }
 
+    /// Latest state of gamepad `slot` (`None` = gone: stop sending it).
+    #[inline]
+    pub fn on_pad(&mut self, slot: u8, state: Option<PadState>) {
+        let i = usize::from(slot);
+        let Some(s) = self.pads.state.get_mut(i) else {
+            return;
+        };
+        let bit = 1u8 << i;
+        match state {
+            Some(st) => {
+                if self.pads.mask & bit == 0 || *s != st {
+                    *s = st;
+                    self.pads.mask |= bit;
+                    self.pads_dirty = true;
+                }
+            }
+            None => {
+                if self.pads.mask & bit != 0 {
+                    *s = PadState::NEUTRAL;
+                    self.pads.mask &= !bit;
+                    self.pads_dirty = true;
+                }
+            }
+        }
+    }
+
     /// Queue a reliable event; it goes out on the next `poll`.
     #[inline]
     pub fn push_reliable(&mut self, ev: ReliableEvent) -> Result<(), QueueFull> {
@@ -239,7 +270,10 @@ impl ClientSession {
 
     #[inline]
     fn motion_pending(&self) -> bool {
-        self.cum_rel != self.sent_rel || self.cum_wheel != self.sent_wheel || self.abs_dirty
+        self.cum_rel != self.sent_rel
+            || self.cum_wheel != self.sent_wheel
+            || self.abs_dirty
+            || self.pads_dirty
     }
 
     /// Current retransmission timeout.
@@ -313,10 +347,14 @@ impl ClientSession {
         if self.abs_used {
             p.abs = Some(self.abs);
         }
+        if self.pads.mask != 0 {
+            p.pads = Some(self.pads);
+        }
         if motion_pending {
             self.sent_rel = self.cum_rel;
             self.sent_wheel = self.cum_wheel;
             self.abs_dirty = false;
+            self.pads_dirty = false;
             self.last_motion_tx = now;
             self.tail_due = Some(now + self.rto_us());
         } else if tail_due {
@@ -361,6 +399,11 @@ pub trait HostSink {
     fn wheel(&mut self, v: i32, h: i32);
     /// Reliable event, in order, exactly once.
     fn reliable(&mut self, ev: ReliableEvent);
+    /// Latest state of gamepad `slot`, from every packet that carries it
+    /// (not deduplicated: the sink compares with what it applied).
+    fn pad(&mut self, slot: u8, state: PadState) {
+        let _ = (slot, state);
+    }
 }
 
 /// Host counters.
@@ -386,6 +429,7 @@ pub struct HostSession {
     cum_wheel: (i32, i32),
     last_abs_pkt: u64,
     last_abs: Option<(u16, u16)>,
+    last_pads_pkt: u64,
     expected: u32,
     ack_dirty: bool,
     pending_pong: Option<u64>,
@@ -406,6 +450,7 @@ impl HostSession {
             cum_wheel: (0, 0),
             last_abs_pkt: 0,
             last_abs: None,
+            last_pads_pkt: 0,
             expected: 1,
             ack_dirty: false,
             pending_pong: None,
@@ -476,6 +521,18 @@ impl HostSession {
                 sink.wheel(v, h);
             }
         }
+        // Pad states before reliable events, like motion: the reliable run
+        // only holds edges at or before this packet's state.
+        if let Some(pads) = p.pads {
+            if packet_no > self.last_pads_pkt {
+                self.last_pads_pkt = packet_no;
+                for (slot, st) in pads.iter() {
+                    sink.pad(slot, st);
+                }
+            } else {
+                self.stats.stale_motion += 1;
+            }
+        }
         if let Some(run) = p.reliable {
             self.ack_dirty = true;
             for (seq, ev) in run.iter() {
@@ -531,6 +588,7 @@ mod tests {
         wheel: (i64, i64),
         abs: Vec<(u16, u16)>,
         rel: Vec<ReliableEvent>,
+        pads: Vec<(u8, PadState)>,
     }
 
     impl HostSink for Rec {
@@ -548,6 +606,44 @@ mod tests {
         fn reliable(&mut self, ev: ReliableEvent) {
             self.rel.push(ev);
         }
+        fn pad(&mut self, slot: u8, state: PadState) {
+            self.pads.push((slot, state));
+        }
+    }
+
+    #[test]
+    fn pad_state_rides_every_packet_and_rejects_stale() {
+        use inputlink_core::PadButton;
+        let mut c = ClientSession::new(1, Timing::default(), 1_000_000);
+        let mut host = HostSession::new(1, 350_000, 1_000_000);
+        let mut rec = Rec::default();
+        let _ = c.poll(1_000_000); // initial ping
+        let st = PadState {
+            buttons: PadButton::A.bit(),
+            lx: 1000,
+            ..PadState::NEUTRAL
+        };
+        c.on_pad(2, Some(st));
+        let (h, p) = c.poll(1_000_001).unwrap();
+        let first = wire(h, p);
+        assert_eq!(p.pads.unwrap().mask, 0b100);
+        // Same state again: nothing new to send.
+        c.on_pad(2, Some(st));
+        assert!(c.poll(1_000_002).is_none());
+        // A key press still carries the pad state (repairs a lost one).
+        c.push_reliable(key(4)).unwrap();
+        let (h, p) = c.poll(1_000_003).unwrap();
+        let second = wire(h, p);
+        assert_eq!(p.pads.unwrap().state[2], st);
+        deliver(&mut host, &second, 1_000_010, &mut rec);
+        deliver(&mut host, &first, 1_000_011, &mut rec); // reordered: stale
+        assert_eq!(rec.pads, vec![(2, st)]);
+        // Gone: no longer sent.
+        c.on_pad(2, None);
+        let (_, p) = c.poll(1_000_020).unwrap();
+        assert!(p.pads.is_none());
+        c.on_pad(9, Some(st)); // out of range: ignored
+        assert!(c.poll(1_000_021).is_none());
     }
 
     /// Encode→decode a polled packet, like the wire does.

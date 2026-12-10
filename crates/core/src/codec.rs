@@ -5,6 +5,7 @@
 //! * No panics: every access is bounds-checked and returns [`CodecError`].
 
 use crate::event::{KeyCode, MouseButton, MouseMode, ReliableEvent};
+use crate::gamepad::{MAX_PADS, PadButton, PadState};
 
 /// Protocol version byte.
 pub const VERSION: u8 = 1;
@@ -30,7 +31,8 @@ pub const TAG_LEN: usize = 16;
 /// Max reliable events carried by one packet (= sender window).
 pub const MAX_RELIABLE: usize = 64;
 /// Largest possible plaintext payload.
-pub const MAX_PAYLOAD: usize = 1 + 8 + 4 + 8 + 4 + 5 + 4 * MAX_RELIABLE + 8 + 8;
+pub const MAX_PAYLOAD: usize =
+    1 + 8 + 4 + 8 + 4 + 5 + 4 * MAX_RELIABLE + 8 + 8 + 1 + 1 + PadState::WIRE_LEN * MAX_PADS;
 /// Largest possible DATA packet on the wire.
 pub const MAX_PACKET: usize = HEADER_LEN + MAX_PAYLOAD + TAG_LEN;
 /// Receive buffer size (handshakes are bigger than data packets).
@@ -52,8 +54,23 @@ pub mod flags {
     pub const PING: u8 = 0x20;
     /// Pong echoing a ping timestamp.
     pub const PONG: u8 = 0x40;
-    /// Reserved, must be zero.
-    pub const RESERVED: u8 = 0x80;
+    /// An extension byte ([`ext`]) follows the PONG section.
+    pub const EXT: u8 = 0x80;
+}
+
+/// Extension flag bits (byte present only if [`flags::EXT`] is set).
+pub mod ext {
+    /// Gamepad states: `mask: u8` (slots, bits 0..=3) + 12 B per set bit.
+    pub const PADS: u8 = 0x01;
+    /// Every bit not defined yet; must be zero.
+    pub const RESERVED: u8 = !PADS;
+}
+
+/// Host capability bits, sent after the name in [`HostInfo`] (older hosts
+/// send nothing: no capabilities).
+pub mod caps {
+    /// The host understands gamepad data and can create virtual pads.
+    pub const GAMEPAD: u8 = 0x01;
 }
 
 /// Codec failure. Never panics, never allocates.
@@ -245,6 +262,9 @@ mod ev {
     pub const LEAVE: u8 = 0x07;
     pub const SET_MODE: u8 = 0x08;
     pub const BYE: u8 = 0x09;
+    pub const PAD_DOWN: u8 = 0x0A;
+    pub const PAD_UP: u8 = 0x0B;
+    pub const PAD_REMOVE: u8 = 0x0C;
 }
 
 impl ReliableEvent {
@@ -261,6 +281,9 @@ impl ReliableEvent {
             Self::Leave => (ev::LEAVE, 0, 0),
             Self::SetMode(m) => (ev::SET_MODE, m as u8, 0),
             Self::Bye => (ev::BYE, 0, 0),
+            Self::PadDown(p, b) => (ev::PAD_DOWN, p, b.bit()),
+            Self::PadUp(p, b) => (ev::PAD_UP, p, b.bit()),
+            Self::PadRemove(p) => (ev::PAD_REMOVE, p, 0),
         };
         let c = code.to_le_bytes();
         [k, arg, c[0], c[1]]
@@ -272,6 +295,16 @@ impl ReliableEvent {
         let code = KeyCode(u16::from_le_bytes([b[2], b[3]]));
         let btn = MouseButton::from_u8(b[1]);
         let mode = MouseMode::from_u8(b[1]);
+        let pad = b[1];
+        let pad_ok = (pad as usize) < MAX_PADS;
+        let pad_btn = PadButton::from_bit(code.0);
+        if let (ev::PAD_DOWN | ev::PAD_UP, true, Some(pb)) = (b[0], pad_ok, pad_btn) {
+            return Ok(if b[0] == ev::PAD_DOWN {
+                Self::PadDown(pad, pb)
+            } else {
+                Self::PadUp(pad, pb)
+            });
+        }
         Ok(match (b[0], btn, mode) {
             (ev::KEY_DOWN, _, _) => Self::KeyDown(code),
             (ev::KEY_UP, _, _) => Self::KeyUp(code),
@@ -282,6 +315,7 @@ impl ReliableEvent {
             (ev::LEAVE, _, _) => Self::Leave,
             (ev::SET_MODE, _, Some(m)) => Self::SetMode(m),
             (ev::BYE, _, _) => Self::Bye,
+            (ev::PAD_REMOVE, _, _) if pad_ok => Self::PadRemove(pad),
             _ => return Err(CodecError::BadEvent),
         })
     }
@@ -306,6 +340,36 @@ pub struct PayloadOut<'a> {
     pub ping: Option<u64>,
     /// Pong echo (µs).
     pub pong: Option<u64>,
+    /// Gamepad states (latest wins).
+    pub pads: Option<Pads>,
+}
+
+/// Latest state of the active gamepads: `mask` bit `i` = slot `i` present.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pads {
+    /// Slots present (bits 0..[`MAX_PADS`]).
+    pub mask: u8,
+    /// State per slot (only slots in `mask` are meaningful).
+    pub state: [PadState; MAX_PADS],
+}
+
+impl Pads {
+    /// Valid slot bits.
+    pub const SLOT_MASK: u8 = (1 << MAX_PADS) - 1;
+
+    /// `(slot, state)` for every present slot.
+    pub fn iter(&self) -> impl Iterator<Item = (u8, PadState)> + '_ {
+        self.state
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.mask & (1 << i) != 0)
+            .map(|(i, s)| (i as u8, *s))
+    }
+
+    #[inline]
+    fn encoded_len(&self) -> usize {
+        1 + PadState::WIRE_LEN * (self.mask & Self::SLOT_MASK).count_ones() as usize
+    }
 }
 
 impl PayloadOut<'_> {
@@ -319,6 +383,7 @@ impl PayloadOut<'_> {
             + self.reliable.map_or(0, |(_, e)| 5 + 4 * e.len())
             + self.ping.map_or(0, |_| 8)
             + self.pong.map_or(0, |_| 8)
+            + self.pads.map_or(0, |p| 1 + p.encoded_len())
     }
 
     /// Encode into `out`; returns bytes written.
@@ -344,6 +409,9 @@ impl PayloadOut<'_> {
         }
         if self.pong.is_some() {
             f |= flags::PONG;
+        }
+        if self.pads.is_some() {
+            f |= flags::EXT;
         }
         let mut w = Writer::new(out);
         w.put([f])?;
@@ -378,6 +446,15 @@ impl PayloadOut<'_> {
         }
         if let Some(t) = self.pong {
             w.put(t.to_le_bytes())?;
+        }
+        if let Some(p) = self.pads {
+            if p.mask & !Pads::SLOT_MASK != 0 {
+                return Err(CodecError::Malformed);
+            }
+            w.put([ext::PADS, p.mask])?;
+            for (_, s) in p.iter() {
+                w.put(s.to_wire())?;
+            }
         }
         Ok(w.pos)
     }
@@ -438,6 +515,8 @@ pub struct PayloadIn<'a> {
     pub ping: Option<u64>,
     /// Pong echo.
     pub pong: Option<u64>,
+    /// Gamepad states.
+    pub pads: Option<Pads>,
 }
 
 impl<'a> PayloadIn<'a> {
@@ -445,9 +524,6 @@ impl<'a> PayloadIn<'a> {
     pub fn decode(buf: &'a [u8]) -> Result<Self, CodecError> {
         let mut r = Reader::new(buf);
         let f = r.u8()?;
-        if f & flags::RESERVED != 0 {
-            return Err(CodecError::Malformed);
-        }
         let mut p = PayloadIn::default();
         if f & flags::REL != 0 {
             p.rel = Some((r.i32()?, r.i32()?));
@@ -479,6 +555,28 @@ impl<'a> PayloadIn<'a> {
         if f & flags::PONG != 0 {
             p.pong = Some(r.u64()?);
         }
+        if f & flags::EXT != 0 {
+            let x = r.u8()?;
+            if x & ext::RESERVED != 0 {
+                return Err(CodecError::Malformed);
+            }
+            if x & ext::PADS != 0 {
+                let mask = r.u8()?;
+                if mask & !Pads::SLOT_MASK != 0 {
+                    return Err(CodecError::Malformed);
+                }
+                let mut pads = Pads {
+                    mask,
+                    ..Pads::default()
+                };
+                for (i, s) in pads.state.iter_mut().enumerate() {
+                    if mask & (1 << i) != 0 {
+                        *s = PadState::from_wire(r.take()?);
+                    }
+                }
+                p.pads = Some(pads);
+            }
+        }
         if !r.rest().is_empty() {
             return Err(CodecError::Malformed);
         }
@@ -500,6 +598,8 @@ pub struct HostInfo {
     pub screen_h: u16,
     name: [u8; MAX_NAME],
     name_len: u8,
+    /// Capability bits ([`caps`]); 0 from hosts older than 0.4.
+    pub caps: u8,
 }
 
 impl HostInfo {
@@ -511,7 +611,14 @@ impl HostInfo {
             screen_h,
             name: buf,
             name_len: len,
+            caps: 0,
         }
+    }
+
+    /// Same, advertising capability bits ([`caps`]).
+    pub fn with_caps(mut self, caps: u8) -> Self {
+        self.caps = caps;
+        self
     }
 
     /// Host display name.
@@ -531,7 +638,10 @@ impl HostInfo {
             .get_mut(w.pos..w.pos + n)
             .ok_or(CodecError::BufferTooSmall)?;
         dst.copy_from_slice(self.name.get(..n).ok_or(CodecError::Malformed)?);
-        Ok(w.pos + n)
+        w.pos += n;
+        // Older clients stop reading after the name, so this byte is ignored.
+        w.put([self.caps])?;
+        Ok(w.pos)
     }
 
     /// Decode.
@@ -545,7 +655,9 @@ impl HostInfo {
         }
         let raw = r.slice(n)?;
         let s = core::str::from_utf8(raw).map_err(|_| CodecError::Malformed)?;
-        Ok(Self::new(screen_w, screen_h, s))
+        // Optional (absent from older hosts).
+        let caps = r.u8().unwrap_or(0);
+        Ok(Self::new(screen_w, screen_h, s).with_caps(caps))
     }
 }
 
@@ -586,6 +698,12 @@ mod tests {
             v.push(ReliableEvent::ButtonDown(b));
             v.push(ReliableEvent::ButtonUp(b));
         }
+        for (i, b) in PadButton::ALL.into_iter().enumerate() {
+            let pad = (i % MAX_PADS) as u8;
+            v.push(ReliableEvent::PadDown(pad, b));
+            v.push(ReliableEvent::PadUp(pad, b));
+        }
+        v.push(ReliableEvent::PadRemove(3));
         v
     }
 
@@ -695,6 +813,26 @@ mod tests {
             reliable: Some((u32::MAX - 2, &events)),
             ping: Some(123_456),
             pong: Some(u64::MAX),
+            pads: Some(Pads {
+                mask: 0b1010,
+                state: [
+                    PadState::NEUTRAL,
+                    PadState {
+                        buttons: PadButton::A.bit() | PadButton::Guide.bit(),
+                        lt: 1,
+                        rt: 255,
+                        lx: i16::MIN,
+                        ly: i16::MAX,
+                        rx: -5,
+                        ry: 5,
+                    },
+                    PadState::NEUTRAL,
+                    PadState {
+                        lt: 9,
+                        ..PadState::NEUTRAL
+                    },
+                ],
+            }),
         };
         let mut buf = [0u8; MAX_PAYLOAD];
         let n = p.encode(&mut buf).unwrap();
@@ -706,6 +844,7 @@ mod tests {
         assert_eq!(d.ack, p.ack);
         assert_eq!(d.ping, p.ping);
         assert_eq!(d.pong, p.pong);
+        assert_eq!(d.pads, p.pads);
         let run = d.reliable.unwrap();
         assert_eq!(run.len(), events.len());
         let got: Vec<_> = run.iter().collect();
@@ -726,6 +865,10 @@ mod tests {
             reliable: Some((0, &events)),
             ping: Some(1),
             pong: Some(1),
+            pads: Some(Pads {
+                mask: Pads::SLOT_MASK,
+                state: [PadState::NEUTRAL; MAX_PADS],
+            }),
         };
         assert_eq!(p.encoded_len(), MAX_PAYLOAD);
         let mut buf = [0u8; MAX_PAYLOAD];
@@ -742,7 +885,16 @@ mod tests {
     #[test]
     fn payload_rejects_garbage() {
         assert_eq!(PayloadIn::decode(&[]), Err(CodecError::Truncated));
-        assert_eq!(PayloadIn::decode(&[0x80]), Err(CodecError::Malformed));
+        assert_eq!(PayloadIn::decode(&[0x80]), Err(CodecError::Truncated));
+        assert_eq!(PayloadIn::decode(&[0x80, 0x02]), Err(CodecError::Malformed));
+        assert_eq!(
+            PayloadIn::decode(&[0x80, ext::PADS, 0x10]),
+            Err(CodecError::Malformed)
+        );
+        assert_eq!(
+            PayloadIn::decode(&[0x80, ext::PADS, 0x01, 0, 0]),
+            Err(CodecError::Truncated)
+        );
         assert_eq!(PayloadIn::decode(&[0x01, 0, 0]), Err(CodecError::Truncated));
         assert_eq!(PayloadIn::decode(&[0x00, 0]), Err(CodecError::Malformed));
         // count > 64
@@ -784,6 +936,12 @@ mod tests {
         let d = HostInfo::decode(&buf[..n]).unwrap();
         assert_eq!(d, h);
         assert_eq!(d.name(), "gaming-pc");
+        assert_eq!(d.caps, 0);
+        let hc = HostInfo::new(1, 2, "x").with_caps(caps::GAMEPAD);
+        let n = hc.encode(&mut buf).unwrap();
+        assert_eq!(HostInfo::decode(&buf[..n]).unwrap().caps, caps::GAMEPAD);
+        // Older host: no caps byte at all.
+        assert_eq!(HostInfo::decode(&buf[..n - 1]).unwrap().caps, 0);
         let long = "ñ".repeat(40); // 80 bytes, 2-byte chars
         let h2 = HostInfo::new(1, 1, &long);
         assert_eq!(h2.name().len(), 32);

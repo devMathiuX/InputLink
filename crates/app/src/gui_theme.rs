@@ -732,6 +732,51 @@ pub fn chip(ui: &mut egui::Ui, icon_glyph: &str, text: &str, ok: bool) {
         });
 }
 
+/// On/off switch with a label at its right. Returns the response of the
+/// switch (`changed()` when toggled).
+pub fn switch(ui: &mut egui::Ui, on: &mut bool, text: &str) -> Response {
+    ui.horizontal(|ui| {
+        let size = Vec2::new(40.0, 22.0);
+        let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
+        if resp.clicked() {
+            *on = !*on;
+            resp.mark_changed();
+        }
+        let t = ui.ctx().animate_bool_responsive(resp.id, *on);
+        let fill = if *on {
+            mix(INNER, GREEN_2, 0.25 + 0.6 * t)
+        } else {
+            INNER
+        };
+        let border = if *on {
+            alpha(GREEN_2, 180)
+        } else {
+            INNER_BORDER
+        };
+        let p = ui.painter();
+        let r = rect.height() / 2.0;
+        p.rect(
+            rect,
+            CornerRadius::same(r as u8),
+            fill,
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+        let x = egui::lerp((rect.left() + r)..=(rect.right() - r), t);
+        let knob = if *on { Color32::WHITE } else { TEXT_2 };
+        p.circle_filled(egui::pos2(x, rect.center().y), r - 4.0, knob);
+        let label = ui.add(
+            egui::Label::new(RichText::new(text).size(15.0).color(TEXT_2)).sense(Sense::click()),
+        );
+        if label.clicked() {
+            *on = !*on;
+            resp.mark_changed();
+        }
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    })
+    .inner
+}
+
 /// Keycap-style label for hotkeys.
 pub fn keycap(ui: &mut egui::Ui, text: &str) {
     egui::Frame::new()
