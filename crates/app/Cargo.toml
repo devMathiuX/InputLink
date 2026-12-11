@@ -51,7 +51,8 @@ gui = ["dep:eframe"]
 # Wayland), no webview or C++ toolkit; it repaints only on input or when
 # asked (status refresh 4 times per second), so idle CPU stays near 0. It runs
 # on the main thread and only reads atomics: never on the input path.
-eframe = { version = "0.38", optional = true, default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+# `links` makes `open_url` actually open the browser (webbrowser crate).
+eframe = { version = "0.38", optional = true, default-features = false, features = ["default_fonts", "glow", "links", "wayland", "x11"] }
 # mDNS discovery (named in the spec); own thread, no async runtime.
 mdns-sd = "0.22"
 # List local interface addresses to show the host IP. Already in the tree
