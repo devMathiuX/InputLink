@@ -661,6 +661,11 @@ impl HostUi {
                             retry = true;
                         }
                     });
+                    // If no browser opens, the link can still be copied by hand.
+                    ui.label(
+                        RichText::new("¿No se abre el navegador? Copiá el link:").color(TEXT_2),
+                    );
+                    copy_card(ui, inputlink_platform::gamepad::VIGEM_URL, 13.0);
                 } else if !hint.is_empty() {
                     th::hint(ui, icon::INFO, hint);
                 }
