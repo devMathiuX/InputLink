@@ -38,13 +38,55 @@ struct Range {
     max: i32,
 }
 
-impl Range {
-    fn of(info: &AbsInfo) -> Self {
-        Self {
-            min: info.minimum(),
-            max: info.maximum(),
-        }
-    }
+/// What an evdev absolute axis means for one device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role {
+    Lx,
+    Ly,
+    Rx,
+    Ry,
+    Lt,
+    Rt,
+}
+
+/// Role of axis `code`. `z_stick`: the right stick is on `ABS_Z/ABS_RZ`
+/// (generic DirectInput-style pads through `hid-generic`, and the DualShock 4
+/// with the old `hid-sony` driver, whose triggers are then `ABS_RX/ABS_RY`).
+fn role(code: u16, z_stick: bool) -> Option<Role> {
+    Some(match Abs(code) {
+        Abs::ABS_X => Role::Lx,
+        Abs::ABS_Y => Role::Ly,
+        Abs::ABS_RX if z_stick => Role::Lt,
+        Abs::ABS_RY if z_stick => Role::Rt,
+        Abs::ABS_RX => Role::Rx,
+        Abs::ABS_RY => Role::Ry,
+        Abs::ABS_Z if z_stick => Role::Rx,
+        Abs::ABS_RZ if z_stick => Role::Ry,
+        Abs::ABS_Z | Abs::ABS_BRAKE => Role::Lt,
+        Abs::ABS_RZ | Abs::ABS_GAS => Role::Rt,
+        _ => return None,
+    })
+}
+
+/// Is the resting `value` near the middle of `[min, max]` (a stick), rather
+/// than at one end (a trigger)?
+fn centered(min: i32, max: i32, value: i32) -> bool {
+    let span = i64::from(max) - i64::from(min);
+    let mid = (i64::from(min) + i64::from(max)) / 2;
+    span > 0 && (i64::from(value) - mid).abs() * 4 <= span
+}
+
+/// Decide from the axes a device reports (`(code, min, max, resting value)`)
+/// whether its right stick is `ABS_Z/ABS_RZ`: both sit centered at rest
+/// (triggers rest at one end) and `ABS_RX/ABS_RY` are not a centered pair.
+fn z_is_stick(axes: &[(u16, i32, i32, i32)]) -> bool {
+    let is_centered = |code: Abs| {
+        axes.iter()
+            .any(|&(c, min, max, v)| c == code.0 && centered(min, max, v))
+    };
+    is_centered(Abs::ABS_Z)
+        && is_centered(Abs::ABS_RZ)
+        && !(is_centered(Abs::ABS_RX) && is_centered(Abs::ABS_RY))
 }
 
 /// Axis ranges of one device (indexed by our own axis order).
@@ -58,6 +100,8 @@ struct Ranges {
     rt: Range,
     /// The triggers are analog axes (else `BTN_TL2/TR2` are used).
     analog_triggers: bool,
+    /// The right stick is `ABS_Z/ABS_RZ` (see [`role`]).
+    z_stick: bool,
 }
 
 /// evdev → [`PadState`] translation for one device.
@@ -112,33 +156,39 @@ impl PadDev {
         let id = dev.input_id();
         let positional = matches!(id.vendor(), VENDOR_SONY | VENDOR_NINTENDO);
         let name = dev.name().unwrap_or("joystick").to_owned();
-        let mut values = Vec::new();
-        for (axis, info) in dev.get_absinfo()? {
-            let r = Range::of(&info);
-            match axis {
-                Abs::ABS_X => ranges.lx = r,
-                Abs::ABS_Y => ranges.ly = r,
-                Abs::ABS_RX => ranges.rx = r,
-                Abs::ABS_RY => ranges.ry = r,
-                Abs::ABS_Z | Abs::ABS_BRAKE => {
+        let axes: Vec<(u16, i32, i32, i32)> = dev
+            .get_absinfo()?
+            .map(|(axis, info)| (axis.0, info.minimum(), info.maximum(), info.value()))
+            .collect();
+        ranges.z_stick = z_is_stick(&axes);
+        if ranges.z_stick {
+            info!(device = %name, "joystick: stick derecho en ABS_Z/ABS_RZ");
+        }
+        for &(code, min, max, _) in &axes {
+            let r = Range { min, max };
+            match role(code, ranges.z_stick) {
+                Some(Role::Lx) => ranges.lx = r,
+                Some(Role::Ly) => ranges.ly = r,
+                Some(Role::Rx) => ranges.rx = r,
+                Some(Role::Ry) => ranges.ry = r,
+                Some(Role::Lt) => {
                     ranges.lt = r;
                     ranges.analog_triggers = true;
                 }
-                Abs::ABS_RZ | Abs::ABS_GAS => {
+                Some(Role::Rt) => {
                     ranges.rt = r;
                     ranges.analog_triggers = true;
                 }
-                _ => {}
+                None => {}
             }
-            values.push((axis.0, info.value()));
         }
         let mut map = Mapper {
             ranges,
             positional,
             state: PadState::NEUTRAL,
         };
-        for (axis, v) in values {
-            map.on_abs(axis, v);
+        for &(code, _, _, v) in &axes {
+            map.on_abs(code, v);
         }
         if let Ok(keys) = dev.get_key_state() {
             for k in keys.iter() {
@@ -237,13 +287,16 @@ impl Mapper {
     fn on_abs(&mut self, code: u16, v: i32) {
         let r = &self.ranges;
         let s = &mut self.state;
+        match role(code, r.z_stick) {
+            Some(Role::Lx) => s.lx = scale_axis(v, r.lx.min, r.lx.max),
+            Some(Role::Ly) => s.ly = invert_axis(scale_axis(v, r.ly.min, r.ly.max)),
+            Some(Role::Rx) => s.rx = scale_axis(v, r.rx.min, r.rx.max),
+            Some(Role::Ry) => s.ry = invert_axis(scale_axis(v, r.ry.min, r.ry.max)),
+            Some(Role::Lt) => s.lt = scale_trigger(v, r.lt.min, r.lt.max),
+            Some(Role::Rt) => s.rt = scale_trigger(v, r.rt.min, r.rt.max),
+            None => {}
+        }
         match Abs(code) {
-            Abs::ABS_X => s.lx = scale_axis(v, r.lx.min, r.lx.max),
-            Abs::ABS_Y => s.ly = invert_axis(scale_axis(v, r.ly.min, r.ly.max)),
-            Abs::ABS_RX => s.rx = scale_axis(v, r.rx.min, r.rx.max),
-            Abs::ABS_RY => s.ry = invert_axis(scale_axis(v, r.ry.min, r.ry.max)),
-            Abs::ABS_Z | Abs::ABS_BRAKE => s.lt = scale_trigger(v, r.lt.min, r.lt.max),
-            Abs::ABS_RZ | Abs::ABS_GAS => s.rt = scale_trigger(v, r.rt.min, r.rt.max),
             Abs::ABS_HAT0X => {
                 s.set(PadButton::Left, v < 0);
                 s.set(PadButton::Right, v > 0);
@@ -577,5 +630,96 @@ impl PadInjector for UinputPads {
 
     fn errors(&self) -> u64 {
         self.errors
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const X: u16 = Abs::ABS_X.0;
+    const Y: u16 = Abs::ABS_Y.0;
+    const Z: u16 = Abs::ABS_Z.0;
+    const RX: u16 = Abs::ABS_RX.0;
+    const RY: u16 = Abs::ABS_RY.0;
+    const RZ: u16 = Abs::ABS_RZ.0;
+
+    #[test]
+    fn xpad_layout_keeps_rx_ry_stick() {
+        // xpad: sticks -32768..32767 at 0, triggers 0..255 at 0.
+        let axes = [
+            (X, -32768, 32767, 0),
+            (Y, -32768, 32767, 0),
+            (RX, -32768, 32767, 0),
+            (RY, -32768, 32767, 0),
+            (Z, 0, 255, 0),
+            (RZ, 0, 255, 0),
+        ];
+        assert!(!z_is_stick(&axes));
+        assert_eq!(role(RX, false), Some(Role::Rx));
+        assert_eq!(role(Z, false), Some(Role::Lt));
+    }
+
+    #[test]
+    fn generic_hid_pad_uses_z_rz_as_right_stick() {
+        // hid-generic DirectInput pad: X, Y, Z, RZ, all 0..255 centered.
+        let axes = [
+            (X, 0, 255, 128),
+            (Y, 0, 255, 127),
+            (Z, 0, 255, 128),
+            (RZ, 0, 255, 128),
+        ];
+        assert!(z_is_stick(&axes));
+        assert_eq!(role(Z, true), Some(Role::Rx));
+        assert_eq!(role(RZ, true), Some(Role::Ry));
+    }
+
+    #[test]
+    fn old_hid_sony_ds4_triggers_on_rx_ry() {
+        let axes = [
+            (X, 0, 255, 128),
+            (Y, 0, 255, 128),
+            (Z, 0, 255, 128),
+            (RZ, 0, 255, 128),
+            (RX, 0, 255, 0),
+            (RY, 0, 255, 0),
+        ];
+        assert!(z_is_stick(&axes));
+        assert_eq!(role(RX, true), Some(Role::Lt));
+        assert_eq!(role(RY, true), Some(Role::Rt));
+    }
+
+    #[test]
+    fn hid_playstation_ds4_unchanged() {
+        // Sticks on X/Y/RX/RY centered, triggers Z/RZ at 0.
+        let axes = [
+            (X, 0, 255, 128),
+            (Y, 0, 255, 128),
+            (RX, 0, 255, 128),
+            (RY, 0, 255, 128),
+            (Z, 0, 255, 0),
+            (RZ, 0, 255, 0),
+        ];
+        assert!(!z_is_stick(&axes));
+    }
+
+    #[test]
+    fn generic_pad_z_rz_maps_to_right_stick_state() {
+        let mut ranges = Ranges {
+            z_stick: true,
+            ..Ranges::default()
+        };
+        ranges.rx = Range { min: 0, max: 255 };
+        ranges.ry = Range { min: 0, max: 255 };
+        let mut m = Mapper {
+            ranges,
+            positional: false,
+            state: PadState::NEUTRAL,
+        };
+        m.on_abs(Z, 255);
+        m.on_abs(RZ, 0);
+        assert_eq!(m.state.rx, 32767);
+        assert_eq!(m.state.ry, 32767, "up on evdev is up on XInput");
+        assert_eq!(m.state.lt, 0);
     }
 }

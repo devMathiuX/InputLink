@@ -366,6 +366,30 @@ impl PermUi {
     }
 }
 
+/// Open `url` in the default browser. eframe's `open_url` goes through the
+/// `webbrowser` crate, which on Windows rebuilds the browser's command line
+/// from the registry and failed on real machines; the shell handlers below
+/// are what Explorer, Finder and file managers use.
+fn open_link(url: &str) {
+    use std::process::Command;
+    #[cfg(target_os = "windows")]
+    let r = Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn()
+        .or_else(|_| Command::new("explorer").arg(url).spawn());
+    #[cfg(target_os = "macos")]
+    let r = Command::new("open").arg(url).spawn();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let r = Command::new("xdg-open").arg(url).spawn();
+    match r {
+        // Reap the launcher so it doesn't linger as a zombie.
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+        }
+        Err(e) => tracing::warn!("no se pudo abrir el navegador ({url}): {e}"),
+    }
+}
+
 /// Big monospace value in its own card, with a "Copiar" button.
 fn copy_card(ui: &mut egui::Ui, value: &str, size: f32) {
     th::card(ui, |ui| {
@@ -653,9 +677,7 @@ impl HostUi {
                     ui.horizontal(|ui| {
                         if th::primary_button(ui, icon::LINK, "Descargar ViGEmBus", true).clicked()
                         {
-                            ui.ctx().open_url(egui::OpenUrl::new_tab(
-                                inputlink_platform::gamepad::VIGEM_URL,
-                            ));
+                            open_link(inputlink_platform::gamepad::VIGEM_URL);
                         }
                         if th::secondary_button(ui, icon::REFRESH, "Reintentar").clicked() {
                             retry = true;
