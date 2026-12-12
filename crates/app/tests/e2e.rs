@@ -350,3 +350,101 @@ fn relative_mode_ignores_edges() {
     }
     assert!(!r.pipe.state().remote);
 }
+
+/// Injector whose motion blocks like `SendInput` behind a slow low-level
+/// hook (a game or anti-cheat): the session must survive it.
+struct SlowInjector(RecordingInjector);
+
+impl inputlink_platform::InputInjector for SlowInjector {
+    fn motion(&mut self, dx: i32, dy: i32) {
+        std::thread::sleep(Duration::from_millis(600));
+        self.0.motion(dx, dy);
+    }
+    fn abs(&mut self, x: u16, y: u16) {
+        self.0.abs(x, y);
+    }
+    fn wheel(&mut self, v: i32, h: i32) {
+        self.0.wheel(v, h);
+    }
+    fn key(&mut self, code: KeyCode, down: bool) {
+        self.0.key(code, down);
+    }
+    fn button(&mut self, b: MouseButton, down: bool) {
+        self.0.button(b, down);
+    }
+    fn screen_size(&self) -> (u16, u16) {
+        self.0.screen_size()
+    }
+    fn errors(&self) -> u64 {
+        0
+    }
+}
+
+#[test]
+fn slow_injection_does_not_drop_the_session() {
+    use inputlink::inject_worker::{InjectWorker, QueuedHost};
+    use inputlink_net::TxCmd;
+    use inputlink_platform::InputInjector;
+
+    let rec = RecordingInjector::default();
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (mut worker, q) = InjectWorker::spawn(
+        HostSide::new(SlowInjector(rec.clone())),
+        |h| h.injector().errors(),
+        || {},
+    )
+    .unwrap();
+    let host = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let st = HostStatus::default();
+            run_host(
+                &sock,
+                &mut NullAcceptor,
+                HostOptions::default(),
+                &mut QueuedHost::new(q),
+                &stop,
+                &st,
+            )
+            .unwrap();
+        })
+    };
+    let link = ClientLink::start(
+        UdpSocket::bind("127.0.0.1:0").unwrap(),
+        vec![addr],
+        NullConnector,
+        ClientOptions::default(),
+        None,
+    )
+    .unwrap();
+    let st = Arc::clone(link.status());
+    assert!(wait_for(|| st.is_up()));
+    let generation = st.generation.load(Ordering::Acquire);
+    let tx = link.sender();
+    // ~1.5 s of mouse movement while every injection takes 600 ms
+    // (the default timeout is 350 ms).
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(1500) {
+        tx.send(TxCmd::Motion(1, 0)).unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(st.is_up(), "connection dropped while injection was slow");
+    }
+    assert_eq!(st.generation.load(Ordering::Acquire), generation);
+    stop.store(true, Ordering::Release);
+    host.join().unwrap();
+    worker.stop();
+    link.shutdown();
+    // Motion piled up during each stall was merged, not replayed one by one,
+    // and nothing was lost.
+    let moves: Vec<i32> = events(&rec)
+        .into_iter()
+        .filter_map(|e| match e {
+            InputEvent::MouseMove { dx, .. } => Some(dx),
+            _ => None,
+        })
+        .collect();
+    assert!(moves.len() <= 6, "{} separate moves", moves.len());
+    assert!(moves.iter().sum::<i32>() > 100);
+}
