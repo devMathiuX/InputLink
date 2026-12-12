@@ -690,6 +690,27 @@ mod tests {
     }
 
     #[test]
+    fn gamesir_tegenaria_lite() {
+        // evtest of USB 3537:1093 (hid-generic): right stick on Z/RZ,
+        // analog triggers on GAS/BRAKE, everything 0..255.
+        const GAS: u16 = Abs::ABS_GAS.0;
+        const BRAKE: u16 = Abs::ABS_BRAKE.0;
+        let axes = [
+            (X, 0, 255, 128),
+            (Y, 0, 255, 128),
+            (Z, 0, 255, 128),
+            (RZ, 0, 255, 128),
+            (GAS, 0, 255, 0),
+            (BRAKE, 0, 255, 0),
+        ];
+        assert!(z_is_stick(&axes));
+        assert_eq!(role(Z, true), Some(Role::Rx));
+        assert_eq!(role(RZ, true), Some(Role::Ry));
+        assert_eq!(role(BRAKE, true), Some(Role::Lt));
+        assert_eq!(role(GAS, true), Some(Role::Rt));
+    }
+
+    #[test]
     fn hid_playstation_ds4_unchanged() {
         // Sticks on X/Y/RX/RY centered, triggers Z/RZ at 0.
         let axes = [
