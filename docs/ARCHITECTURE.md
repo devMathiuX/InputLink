@@ -68,9 +68,16 @@ devuelve acciones; así se testea de forma determinista sin sockets ni relojes.
   los reenvía por el mismo canal, así **un solo hilo es dueño del estado de
   sesión** (sin `Mutex`). El canal es `crossbeam_channel::bounded` (buffer de
   array preasignado: enviar un mensaje no asigna heap).
-* **Host: 1 hilo caliente.** Recibe, descifra e inyecta en el mismo hilo. Cero
-  saltos entre hilos, cero locks. El timeout de lectura del socket (50 ms) hace
-  de reloj para heartbeat y detección de caída.
+* **Host: 2 hilos calientes.** El hilo de red recibe, descifra, contesta
+  ACK/PONG y encola; el hilo de inyección (`inject_worker.rs`) inyecta. En
+  Windows `SendInput` espera a todos los hooks de bajo nivel del sistema: un
+  juego o antitrampas lento (p. ej. FiveM) puede trabarlo cientos de ms, y si
+  eso pasara en el hilo de red el cliente daría la conexión por perdida. En la
+  cola, movimiento/rueda/joystick pendientes se fusionan (suma o último estado)
+  para ponerse al día de golpe; teclas, botones y eventos de sesión mantienen
+  el orden y nunca se descartan. El dibujo de arriba muestra el flujo lógico.
+  El timeout de lectura del socket hace de reloj para heartbeat y detección de
+  caída.
 * **Sin runtime async.** No hay tokio en ningún lado: mDNS (`mdns-sd`) tiene su
   propio hilo y no necesita runtime.
 * **Modo ultra low latency (opcional, explícito):** el hilo TX hace spin con

@@ -15,6 +15,7 @@ pub mod gui;
 #[cfg(feature = "gui")]
 pub mod gui_theme;
 pub mod host;
+pub mod inject_worker;
 pub mod linux_perms;
 pub mod logbuf;
 pub mod mdns;

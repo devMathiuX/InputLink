@@ -28,6 +28,7 @@ use crate::client::{ClientShared, Pipeline};
 use crate::config::{self, Config};
 use crate::firewall;
 use crate::host::{HostShared, HostSide};
+use crate::inject_worker::{InjectWorker, QueuedHost};
 use crate::mdns::{self, Announcer};
 use crate::netinfo::{self, LocalAddr};
 use crate::run::{AnyError, HostBackend, Target, thread_init};
@@ -260,22 +261,32 @@ impl HostService {
             side = side.with_pads(p);
         }
         let shared = side.shared();
+        // Injection runs on its own thread: a game or anti-cheat that slows
+        // SendInput down must not stop the host from answering the client.
+        let (worker, queue) = {
+            let init = Arc::clone(&init);
+            InjectWorker::spawn(side, |h| h.injector().errors(), move || init("inyección"))?
+        };
         let thread = {
             let (stop, st) = (Arc::clone(&stop), Arc::clone(&status));
             let mut acceptor = acceptor;
+            let mut worker = worker;
             std::thread::Builder::new()
                 .name("inputlink-host".into())
                 .spawn(move || {
                     init("host");
+                    let mut net = QueuedHost::new(queue);
                     let r = inputlink_net::run_host(
                         &sock,
                         &mut BoxedAcceptor(&mut *acceptor),
                         opts,
-                        &mut side,
+                        &mut net,
                         &stop,
                         &st,
                     );
-                    side.release_all();
+                    // Injects what is left (including the session end, which
+                    // releases every key) and drops the injector.
+                    worker.stop();
                     r.map_err(|e| {
                         error!("error de red en el host: {e}");
                         e.to_string()
