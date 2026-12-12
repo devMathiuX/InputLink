@@ -88,7 +88,35 @@ fn vk_override(code: KeyCode) -> Option<u16> {
 impl InputInjector for WinInjector {
     #[inline]
     fn motion(&mut self, dx: i32, dy: i32) {
-        self.mouse(dx, dy, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE);
+        if !crate::compat_mouse() {
+            self.mouse(dx, dy, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE);
+            return;
+        }
+        // Compatibility: plain moves, each no bigger than a real mouse
+        // report, all in one SendInput call.
+        let mut buf = [INPUT::default(); crate::MAX_STEPS];
+        let mut n = 0;
+        for (x, y) in crate::split_motion(dx, dy) {
+            if let Some(slot) = buf.get_mut(n) {
+                *slot = INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: x,
+                            dy: y,
+                            mouseData: 0,
+                            dwFlags: MOUSEEVENTF_MOVE,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                };
+                n += 1;
+            }
+        }
+        if let Some(inputs) = buf.get(..n) {
+            self.send(inputs);
+        }
     }
 
     fn abs(&mut self, x: u16, y: u16) {

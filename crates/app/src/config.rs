@@ -63,6 +63,9 @@ pub struct HostCfg {
     /// Create virtual gamepads for the client's joysticks (Windows needs
     /// the ViGEmBus driver; not available on macOS).
     pub gamepad: bool,
+    /// Compatibility mouse injection (Windows, experimental): for games
+    /// that misbehave with the default (FiveM).
+    pub compat_mouse: bool,
 }
 
 impl Default for HostCfg {
@@ -74,6 +77,7 @@ impl Default for HostCfg {
             timeout_ms: 350,
             mdns: true,
             gamepad: true,
+            compat_mouse: false,
         }
     }
 }

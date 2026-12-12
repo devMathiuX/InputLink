@@ -203,6 +203,46 @@ pub struct BackendOptions {
     pub screen: Option<(u16, u16)>,
 }
 
+/// Compatibility mouse injection (Windows host, experimental): plain
+/// relative moves split into steps no bigger than a real mouse report,
+/// instead of one `MOUSEEVENTF_MOVE_NOCOALESCE` move per delta. Some games
+/// (FiveM) misbehave with the default. Ignored on other systems.
+static COMPAT_MOUSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turn compatibility mouse injection on or off (takes effect at once).
+pub fn set_compat_mouse(on: bool) {
+    COMPAT_MOUSE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Compatibility mouse injection is on.
+pub fn compat_mouse() -> bool {
+    COMPAT_MOUSE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Largest step of one compatibility move (a real mouse report is ±127).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const STEP: i32 = 127;
+/// Most steps per compatibility move; beyond that the rest goes in the last.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const MAX_STEPS: usize = 64;
+
+/// Split `(dx, dy)` into at most [`MAX_STEPS`] steps of at most [`STEP`]
+/// per axis (the last step takes any excess), summing to the original.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn split_motion(dx: i32, dy: i32) -> impl Iterator<Item = (i32, i32)> {
+    let longest = dx.unsigned_abs().max(dy.unsigned_abs());
+    let steps = longest.div_ceil(STEP as u32).clamp(1, MAX_STEPS as u32) as i32;
+    (0..steps).map(move |i| {
+        // Even split with the rounding spread over the steps.
+        let part = |d: i32| {
+            let d = i64::from(d);
+            let (i, n) = (i64::from(i), i64::from(steps));
+            (d * (i + 1) / n - d * i / n) as i32
+        };
+        (part(dx), part(dy))
+    })
+}
+
 /// Native capture for this OS.
 pub fn native_capture(
     ctl: std::sync::Arc<CaptureControl>,
@@ -296,5 +336,33 @@ pub fn pointer_position() -> Option<PointerPos> {
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         None
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::{MAX_STEPS, STEP, split_motion};
+
+    #[test]
+    fn split_keeps_the_total_and_bounds_steps() {
+        for (dx, dy) in [
+            (0, 0),
+            (5, -3),
+            (127, 0),
+            (128, -1),
+            (-1000, 400),
+            (100_000, 7),
+        ] {
+            let v: Vec<_> = split_motion(dx, dy).collect();
+            assert!(!v.is_empty() && v.len() <= MAX_STEPS);
+            assert_eq!(v.iter().map(|s| s.0).sum::<i32>(), dx);
+            assert_eq!(v.iter().map(|s| s.1).sum::<i32>(), dy);
+            if dx.unsigned_abs().max(dy.unsigned_abs()) <= STEP as u32 * MAX_STEPS as u32 {
+                assert!(
+                    v.iter().all(|s| s.0.abs() <= STEP && s.1.abs() <= STEP),
+                    "{v:?}"
+                );
+            }
+        }
     }
 }

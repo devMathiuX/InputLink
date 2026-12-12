@@ -67,6 +67,9 @@ struct App {
     screen: Screen,
 }
 
+/// Present in the state dir while "Mouse compatible" is on.
+const MOUSE_COMPAT_FILE: &str = "mouse-compat";
+
 fn load_role(dir: &std::path::Path) -> Option<Role> {
     match std::fs::read_to_string(dir.join("gui-role")).ok()?.trim() {
         "host" => Some(Role::Host),
@@ -433,7 +436,11 @@ impl HostUi {
         } else {
             HostBackend::Native
         };
-        match HostService::start(cfg, &cfg.host.listen, backend, sec) {
+        let started = HostService::start(cfg, &cfg.host.listen, backend, sec);
+        if dir.join(MOUSE_COMPAT_FILE).exists() {
+            inputlink_platform::set_compat_mouse(true);
+        }
+        match started {
             Ok(svc) => Self {
                 svc: Some(svc),
                 error: None,
@@ -697,6 +704,37 @@ impl HostUi {
         if retry {
             self.restart(cfg, dir, None, false);
             return back;
+        }
+
+        // Experimental mouse injection for games that misbehave (Windows).
+        if cfg!(windows) {
+            th::card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(icon::INFO).size(18.0).color(th::CYAN));
+                    ui.label(
+                        RichText::new("Mouse en juegos (prueba)")
+                            .font(th::bold(16.0))
+                            .color(TEXT),
+                    );
+                });
+                ui.label(
+                    RichText::new(
+                        "Si en algún juego (por ejemplo FiveM) la cámara gira sola o el cursor salta a una esquina, probá activar esto. Se aplica al instante.",
+                    )
+                    .color(TEXT_2),
+                );
+                let mut on = inputlink_platform::compat_mouse();
+                if th::switch(ui, &mut on, "Mouse compatible").changed() {
+                    inputlink_platform::set_compat_mouse(on);
+                    let f = dir.join(MOUSE_COMPAT_FILE);
+                    let _ = if on {
+                        std::fs::write(&f, "1")
+                    } else {
+                        std::fs::remove_file(&f)
+                    };
+                    tracing::info!(on, "mouse compatible");
+                }
+            });
         }
 
         // Firewall.

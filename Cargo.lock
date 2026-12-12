@@ -1671,7 +1671,7 @@ dependencies = [
 
 [[package]]
 name = "inputlink"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "clap",
  "crossbeam-channel",
@@ -1691,21 +1691,21 @@ dependencies = [
 
 [[package]]
 name = "inputlink-core"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "criterion",
 ]
 
 [[package]]
 name = "inputlink-hotkeys"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "inputlink-core",
 ]
 
 [[package]]
 name = "inputlink-net"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "criterion",
  "crossbeam-channel",
@@ -1715,7 +1715,7 @@ dependencies = [
 
 [[package]]
 name = "inputlink-platform"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "core-foundation 0.10.1",
  "core-graphics 0.25.0",

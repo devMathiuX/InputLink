@@ -135,6 +135,7 @@ impl HostService {
             ),
             _ => {}
         }
+        inputlink_platform::set_compat_mouse(cfg.host.compat_mouse);
         let screen = cfg.host.screen.map(|[w, h]| (w, h));
         let inj: Box<dyn InputInjector + Send> = match backend {
             HostBackend::Native => inputlink_platform::native_injector(&BackendOptions {
