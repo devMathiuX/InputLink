@@ -40,7 +40,9 @@ Inicio/Aplicaciones/escritorio con el ícono de `icons/`, y el comando
 
 Para una versión nueva: subí `version` en `Cargo.toml` (`[workspace.package]`),
 corré `cargo update --workspace`, mergeá y creá el release/tag `vX.Y.Z`.
-Desde *Actions → Release → Run workflow* se puede hacer una corrida de prueba:
+Desde *Actions → Release → Run workflow* se puede hacer una corrida de prueba
+(con "tag" vacío) o volver a publicar un tag existente que falló por algo ajeno
+al código (poniendo el tag, p. ej. `v0.5.0`). Con "tag" vacío:
 arma todo como artefactos, pero no publica.
 
 ### Actualizaciones desde la app
