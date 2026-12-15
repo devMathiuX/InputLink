@@ -1,0 +1,7 @@
+#!/bin/sh
+# Make `inputlink` work in Terminal: link the CLI inside the bundle into
+# /usr/local/bin (on the default PATH). Plain `inputlink` opens the app.
+set -e
+mkdir -p /usr/local/bin
+ln -sf /Applications/InputLink.app/Contents/MacOS/inputlink /usr/local/bin/inputlink
+exit 0

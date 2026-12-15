@@ -6,6 +6,7 @@
   <key>CFBundleName</key><string>InputLink</string>
   <key>CFBundleDisplayName</key><string>InputLink</string>
   <key>CFBundleExecutable</key><string>inputlink-gui</string>
+  <key>CFBundleIconFile</key><string>inputlink</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
   <key>CFBundleVersion</key><string>1</string>

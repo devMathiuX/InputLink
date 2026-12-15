@@ -54,7 +54,7 @@ jobs:
       - name: tarball
         shell: bash
         run: |
-          name="inputlink-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}"
+          name="inputlink-${GITHUB_REF_NAME//\//-}-linux-${{ matrix.arch }}"
           mkdir -p "dist/$name"
           cp target/release/inputlink target/release/inputlink-gui README.md config.example.toml \
              packaging/linux/70-inputlink.rules packaging/linux/inputlink.desktop "dist/$name/"
@@ -63,12 +63,17 @@ jobs:
         run: |
           cargo install cargo-deb --locked
           cargo deb -p inputlink --no-build --locked -o dist/
+      - name: .rpm
+        run: |
+          cargo install cargo-generate-rpm --locked
+          cargo generate-rpm -p crates/app -o dist/
       - uses: actions/upload-artifact@v4
         with:
           name: linux-${{ matrix.arch }}
           path: |
             dist/*.tar.gz
             dist/*.deb
+            dist/*.rpm
 
   windows:
     needs: [check-version]
@@ -82,7 +87,9 @@ jobs:
       - name: zip
         shell: pwsh
         run: |
-          $name = "inputlink-$env:GITHUB_REF_NAME-windows-x86_64"
+          # Manual runs use the branch name, which may contain "/".
+          $ref = $env:GITHUB_REF_NAME -replace '/', '-'
+          $name = "inputlink-$ref-windows-x86_64"
           New-Item -ItemType Directory -Force "dist/$name/linea-de-comandos" | Out-Null
           # Double-click app at the top; the CLI in a subfolder (same name
           # differing only in case would clash on Windows).
@@ -90,10 +97,25 @@ jobs:
           Copy-Item target/release/inputlink.exe "dist/$name/linea-de-comandos/"
           Copy-Item README.md, config.example.toml "dist/$name/"
           Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+      - name: .msi (Program Files, PATH, Start menu and desktop shortcuts)
+        shell: pwsh
+        run: |
+          # WiX 5 pinned: v7 blocks every command until its maintenance-fee
+          # EULA is accepted.
+          dotnet tool install --global wix --version 5.0.2
+          $ref = $env:GITHUB_REF_NAME -replace '/', '-'
+          # Manual runs (workflow_dispatch) have a branch name, not a tag.
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches.Groups[1].Value
+          wix build packaging/windows/inputlink.wxs -arch x64 `
+            -d Version=$version -d BinDir=target\release -d IconFile=packaging\icons\inputlink.ico `
+            -o "dist/inputlink-$ref-windows-x86_64.msi"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x86_64
-          path: dist/*.zip
+          path: |
+            dist/*.zip
+            dist/*.msi
 
   macos:
     needs: [check-version]
@@ -109,7 +131,7 @@ jobs:
       - run: cargo build --release --locked -p inputlink --target x86_64-apple-darwin
       - name: InputLink.app (universal) + CLI, ad-hoc signature
         run: |
-          name="inputlink-${GITHUB_REF_NAME}-macos-universal"
+          name="inputlink-${GITHUB_REF_NAME//\//-}-macos-universal"
           app="dist/$name/InputLink.app"
           mkdir -p "$app/Contents/MacOS"
           for b in inputlink inputlink-gui; do
@@ -117,18 +139,36 @@ jobs:
               target/aarch64-apple-darwin/release/$b \
               target/x86_64-apple-darwin/release/$b
           done
-          version="${GITHUB_REF_NAME#v}"
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           sed "s|<string>0.1.0</string>|<string>${version}</string>|" packaging/macos/Info.plist > "$app/Contents/Info.plist"
+          mkdir -p "$app/Contents/Resources"
+          cp packaging/icons/inputlink.icns "$app/Contents/Resources/inputlink.icns"
           # Ad-hoc: required to run on Apple Silicon; NOT a Developer ID
           # signature, so Gatekeeper still warns (see README).
           codesign --force --deep --sign - "$app"
           cp README.md config.example.toml "dist/$name/"
           # zip keeps the bundle's permissions and signature (ditto).
           (cd dist && ditto -c -k --keepParent "$name" "$name.zip")
+      - name: .pkg (installs to /Applications + `inputlink` in /usr/local/bin)
+        run: |
+          name="inputlink-${GITHUB_REF_NAME//\//-}-macos-universal"
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          mkdir -p pkgroot/Applications
+          ditto "dist/$name/InputLink.app" pkgroot/Applications/InputLink.app
+          # Not relocatable: always /Applications, even if another copy of
+          # the bundle exists elsewhere (Installer would update that one).
+          pkgbuild --analyze --root pkgroot component.plist
+          /usr/libexec/PlistBuddy -c "Set :0:BundleIsRelocatable false" component.plist
+          pkgbuild --root pkgroot --component-plist component.plist \
+            --scripts packaging/macos/scripts \
+            --identifier io.github.devmathiux.inputlink --version "$version" \
+            --install-location / "dist/$name.pkg"
       - uses: actions/upload-artifact@v4
         with:
           name: macos-universal
-          path: dist/*.zip
+          path: |
+            dist/*.zip
+            dist/*.pkg
 
   publish:
     needs: [linux, windows, macos]

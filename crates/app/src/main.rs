@@ -29,8 +29,9 @@ struct Cli {
     /// Nivel de log (pisa la config; RUST_LOG pisa ambos).
     #[arg(long, global = true)]
     log: Option<String>,
+    /// Sin subcomando abre la aplicación gráfica.
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
@@ -79,6 +80,13 @@ enum Cmd {
     /// Abrir la aplicación gráfica.
     #[cfg(feature = "gui")]
     Gui,
+    /// Buscar una versión nueva en GitHub e instalarla.
+    #[cfg(feature = "updates")]
+    Actualizar {
+        /// Solo avisar si hay una versión nueva; no descargar nada.
+        #[arg(long)]
+        solo_ver: bool,
+    },
     /// Mostrar las IP de este equipo (lo que hay que poner en el cliente).
     Ip,
     /// Linux: dar acceso al teclado/mouse (/dev/input) y a /dev/uinput.
@@ -118,14 +126,115 @@ fn main() {
     }
 }
 
+/// `inputlink` with no subcommand: start the graphical app.
+///
+/// Where the installed app is a separate executable it is launched detached,
+/// so the terminal comes back at once and the OS sees the real app (Windows:
+/// no console window; macOS: the `.app` bundle, which owns the Accessibility
+/// and Input Monitoring permissions). Otherwise the window runs in-process.
+#[cfg(feature = "gui")]
+fn open_app() -> Result<(), AnyError> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(launched) = launch_installed_app(&exe)
+    {
+        return launched;
+    }
+    inputlink::gui_main()
+}
+
+#[cfg(not(feature = "gui"))]
+fn open_app() -> Result<(), AnyError> {
+    use clap::CommandFactory;
+    Cli::command().print_help()?;
+    Ok(())
+}
+
+/// Windows: `inputlink-gui.exe` next to this binary.
+#[cfg(all(feature = "gui", windows))]
+fn launch_installed_app(exe: &Path) -> Option<Result<(), AnyError>> {
+    use std::process::{Command, Stdio};
+    let gui = exe.with_file_name("inputlink-gui.exe");
+    if !gui.is_file() {
+        return None;
+    }
+    let spawned = Command::new(&gui)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    Some(
+        spawned
+            .map(|_| ())
+            .map_err(|e| format!("no se pudo abrir {}: {e}", gui.display()).into()),
+    )
+}
+
+/// macOS: the `.app` bundle this binary lives in (also through the
+/// `/usr/local/bin/inputlink` symlink the installer creates).
+#[cfg(all(feature = "gui", target_os = "macos"))]
+fn launch_installed_app(exe: &Path) -> Option<Result<(), AnyError>> {
+    let exe = exe.canonicalize().ok()?;
+    let bundle = exe.ancestors().find(|p| {
+        p.extension().is_some_and(|e| e == "app") && p.join("Contents/Info.plist").is_file()
+    })?;
+    let status = std::process::Command::new("open").arg(bundle).status();
+    Some(match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("open {} terminó con error ({s})", bundle.display()).into()),
+        Err(e) => Err(format!("no se pudo abrir {}: {e}", bundle.display()).into()),
+    })
+}
+
+/// Linux and others: the window runs in this process.
+#[cfg(all(feature = "gui", not(any(windows, target_os = "macos"))))]
+fn launch_installed_app(_exe: &Path) -> Option<Result<(), AnyError>> {
+    None
+}
+
+/// `inputlink actualizar`.
+#[cfg(feature = "updates")]
+fn self_update(check_only: bool) -> Result<(), AnyError> {
+    use inputlink::update;
+    use std::sync::atomic::AtomicU64;
+    println!("versión instalada: {}", update::CURRENT);
+    let Some(u) = update::check()? else {
+        println!("ya tenés la última versión");
+        return Ok(());
+    };
+    println!("hay una versión nueva: {} ({})", u.version, u.page);
+    if check_only {
+        return Ok(());
+    }
+    let Some((_, asset)) = &u.installer else {
+        println!(
+            "no hay instalador automático para esta instalación: bajala de {}",
+            u.page
+        );
+        return Ok(());
+    };
+    println!(
+        "descargando {} ({:.1} MB)...",
+        asset.name,
+        asset.size as f64 / 1e6
+    );
+    let (kind, path) = update::download(&u, &AtomicU64::new(0))?;
+    println!("verificado (SHA-256). Abriendo el instalador...");
+    update::launch(kind, &path)?;
+    Ok(())
+}
+
 fn real_main() -> Result<(), AnyError> {
     let cli = Cli::parse();
+    // Plain `inputlink` (what the installers put on the PATH) opens the app.
+    let Some(cmd) = cli.cmd else {
+        return open_app();
+    };
     let path = cli.config.clone().unwrap_or_else(config::default_path);
     let cfg = Config::load(&path)?;
     run::init_logging(cli.log.as_deref().unwrap_or(&cfg.general.log_level), None);
     run::install_panic_safety();
 
-    match cli.cmd {
+    match cmd {
         Cmd::Client { hosts, insecure } => {
             let targets = run::client_targets(&cfg, &hosts)?;
             let dir = trust::state_dir(&cfg, &path);
@@ -139,6 +248,8 @@ fn real_main() -> Result<(), AnyError> {
         Cmd::Trust => show_trust(&cfg, &path),
         #[cfg(feature = "gui")]
         Cmd::Gui => inputlink::gui_main(),
+        #[cfg(feature = "updates")]
+        Cmd::Actualizar { solo_ver } => self_update(solo_ver),
         Cmd::Ip => {
             let listen_addr = config::resolve(&cfg.host.listen)
                 .map_err(|e| format!("{}: {e}", cfg.host.listen))?;

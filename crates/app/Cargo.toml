@@ -24,11 +24,39 @@ assets = [
     ["target/release/inputlink", "usr/bin/", "755"],
     ["target/release/inputlink-gui", "usr/bin/", "755"],
     ["../../packaging/linux/inputlink.desktop", "usr/share/applications/", "644"],
+    ["../../packaging/icons/inputlink-48.png", "usr/share/icons/hicolor/48x48/apps/inputlink.png", "644"],
+    ["../../packaging/icons/inputlink-128.png", "usr/share/icons/hicolor/128x128/apps/inputlink.png", "644"],
+    ["../../packaging/icons/inputlink-256.png", "usr/share/icons/hicolor/256x256/apps/inputlink.png", "644"],
+    ["../../packaging/icons/inputlink-512.png", "usr/share/icons/hicolor/512x512/apps/inputlink.png", "644"],
     ["../../packaging/linux/70-inputlink.rules", "lib/udev/rules.d/", "644"],
     ["../../packaging/linux/inputlink-modules.conf", "usr/lib/modules-load.d/inputlink.conf", "644"],
     ["../../README.md", "usr/share/doc/inputlink/", "644"],
     ["../../config.example.toml", "usr/share/doc/inputlink/", "644"],
 ]
+
+# Fedora/openSUSE: `cargo generate-rpm -p crates/app` from the workspace root
+# (paths below are relative to it). Same files as the .deb.
+[package.metadata.generate-rpm]
+name = "inputlink"
+summary = "Teclado y mouse remotos de baja latencia para gaming"
+post_install_script = "packaging/linux/rpm/post_install.sh"
+post_uninstall_script = "packaging/linux/rpm/post_uninstall.sh"
+assets = [
+    { source = "target/release/inputlink", dest = "/usr/bin/inputlink", mode = "755" },
+    { source = "target/release/inputlink-gui", dest = "/usr/bin/inputlink-gui", mode = "755" },
+    { source = "packaging/linux/inputlink.desktop", dest = "/usr/share/applications/inputlink.desktop", mode = "644" },
+    { source = "packaging/icons/inputlink-48.png", dest = "/usr/share/icons/hicolor/48x48/apps/inputlink.png", mode = "644" },
+    { source = "packaging/icons/inputlink-128.png", dest = "/usr/share/icons/hicolor/128x128/apps/inputlink.png", mode = "644" },
+    { source = "packaging/icons/inputlink-256.png", dest = "/usr/share/icons/hicolor/256x256/apps/inputlink.png", mode = "644" },
+    { source = "packaging/icons/inputlink-512.png", dest = "/usr/share/icons/hicolor/512x512/apps/inputlink.png", mode = "644" },
+    { source = "packaging/linux/70-inputlink.rules", dest = "/usr/lib/udev/rules.d/70-inputlink.rules", mode = "644" },
+    { source = "packaging/linux/inputlink-modules.conf", dest = "/usr/lib/modules-load.d/inputlink.conf", mode = "644" },
+    { source = "README.md", dest = "/usr/share/doc/inputlink/README.md", mode = "644", doc = true },
+    { source = "config.example.toml", dest = "/usr/share/doc/inputlink/config.example.toml", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.requires]
+libxkbcommon-x11 = "*"
 
 [[bin]]
 name = "inputlink"
@@ -40,11 +68,14 @@ path = "src/bin/gui.rs"
 required-features = ["gui"]
 
 [features]
-default = ["fast-crypto", "gui"]
+default = ["fast-crypto", "gui", "updates"]
 # Faster ChaCha20-Poly1305 via ring (see crates/net/Cargo.toml).
 fast-crypto = ["inputlink-net/fast-crypto"]
 # Graphical app (`inputlink-gui`, also `inputlink gui`).
 gui = ["dep:eframe"]
+# Update check/download from GitHub Releases (pop-up in the app,
+# `inputlink actualizar`). Needs a C compiler (rustls on ring).
+updates = ["dep:ureq", "dep:rustls", "dep:serde_json", "dep:sha2"]
 
 [dependencies]
 # GUI: egui/eframe. Pure Rust, one crate for Windows/macOS/Linux (X11 and
@@ -68,8 +99,21 @@ serde = { version = "1", features = ["derive"] }
 toml = "1.2"
 # Log formatting + RUST_LOG filtering for `tracing` (off the hot path).
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Update check/download from GitHub Releases (GUI pop-up, `inputlink
+# actualizar`). Blocking HTTP on its own thread, no async runtime; rustls on
+# ring (already in the tree via snow) instead of aws-lc-rs, which needs
+# cmake/NASM to build on Windows.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier", "json"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+serde_json = { version = "1", optional = true }
+sha2 = { version = "0.11", optional = true }
 # SIGINT/SIGTERM/SIGHUP on Unix and SetConsoleCtrlHandler on Windows.
 ctrlc = { version = "3.5", features = ["termination"] }
+
+[build-dependencies]
+# Icon + version info in the Windows .exe (build.rs; only used for Windows
+# targets).
+winresource = { version = "0.1", default-features = false }
 
 [lints]
 workspace = true

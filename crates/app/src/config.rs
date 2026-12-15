@@ -34,6 +34,8 @@ pub struct General {
     pub realtime_priority: bool,
     /// Busy-poll hot threads (lowest latency, one core at 100 %).
     pub ultra_low_latency: bool,
+    /// The app looks for a newer release on GitHub when it opens.
+    pub check_updates: bool,
 }
 
 impl Default for General {
@@ -42,6 +44,7 @@ impl Default for General {
             log_level: "info".into(),
             realtime_priority: true,
             ultra_low_latency: false,
+            check_updates: true,
         }
     }
 }
