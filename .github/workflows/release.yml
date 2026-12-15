@@ -2,27 +2,42 @@ name: Release
 
 # Publish a GitHub Release with ready-to-download binaries when a version
 # tag is pushed:   git tag v0.1.0 && git push origin v0.1.0
+#
+# Actions -> Release -> Run workflow:
+#   - with "tag" empty: dry run, builds and uploads artifacts, no Release.
+#   - with "tag" = an existing tag (v0.5.0): builds that tag with this
+#     workflow and publishes it, e.g. after a tag run failed for reasons
+#     unrelated to the code (no macOS runner available).
 on:
   push:
     tags: ["v*"]
-  workflow_dispatch: # manual dry run: builds and uploads artifacts, no Release
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag a publicar (vX.Y.Z). Vacío = prueba sin publicar."
+        required: false
+        default: ""
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  # Version tag being released, or the branch name on a dry run.
+  REF_NAME: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   check-version:
-    if: startsWith(github.ref, 'refs/tags/')
+    if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - name: tag matches Cargo version
         shell: bash
         run: |
-          tag="${GITHUB_REF_NAME#v}"
+          tag="${REF_NAME#v}"
           ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           if [ "$tag" != "$ver" ]; then
             echo "::error::El tag v$tag no coincide con version = \"$ver\" en Cargo.toml"
@@ -48,13 +63,15 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked -p inputlink
       - name: tarball
         shell: bash
         run: |
-          name="inputlink-${GITHUB_REF_NAME//\//-}-linux-${{ matrix.arch }}"
+          name="inputlink-${REF_NAME//\//-}-linux-${{ matrix.arch }}"
           mkdir -p "dist/$name"
           cp target/release/inputlink target/release/inputlink-gui README.md config.example.toml \
              packaging/linux/70-inputlink.rules packaging/linux/inputlink.desktop "dist/$name/"
@@ -81,6 +98,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked -p inputlink
@@ -88,7 +107,7 @@ jobs:
         shell: pwsh
         run: |
           # Manual runs use the branch name, which may contain "/".
-          $ref = $env:GITHUB_REF_NAME -replace '/', '-'
+          $ref = $env:REF_NAME -replace '/', '-'
           $name = "inputlink-$ref-windows-x86_64"
           New-Item -ItemType Directory -Force "dist/$name/linea-de-comandos" | Out-Null
           # Double-click app at the top; the CLI in a subfolder (same name
@@ -103,7 +122,7 @@ jobs:
           # WiX 5 pinned: v7 blocks every command until its maintenance-fee
           # EULA is accepted.
           dotnet tool install --global wix --version 5.0.2
-          $ref = $env:GITHUB_REF_NAME -replace '/', '-'
+          $ref = $env:REF_NAME -replace '/', '-'
           # Manual runs (workflow_dispatch) have a branch name, not a tag.
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches.Groups[1].Value
           wix build packaging/windows/inputlink.wxs -arch x64 `
@@ -120,9 +139,14 @@ jobs:
   macos:
     needs: [check-version]
     if: ${{ !cancelled() && needs.check-version.result != 'failure' }}
-    runs-on: macos-latest
+    # Intel runner: cross-builds both slices just the same, and GitHub's
+    # arm64 macOS pool (macos-latest) is often out of capacity: v0.5.0's tag
+    # run was cancelled with "job was not acquired by Runner".
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
@@ -131,7 +155,7 @@ jobs:
       - run: cargo build --release --locked -p inputlink --target x86_64-apple-darwin
       - name: InputLink.app (universal) + CLI, ad-hoc signature
         run: |
-          name="inputlink-${GITHUB_REF_NAME//\//-}-macos-universal"
+          name="inputlink-${REF_NAME//\//-}-macos-universal"
           app="dist/$name/InputLink.app"
           mkdir -p "$app/Contents/MacOS"
           for b in inputlink inputlink-gui; do
@@ -151,7 +175,7 @@ jobs:
           (cd dist && ditto -c -k --keepParent "$name" "$name.zip")
       - name: .pkg (installs to /Applications + `inputlink` in /usr/local/bin)
         run: |
-          name="inputlink-${GITHUB_REF_NAME//\//-}-macos-universal"
+          name="inputlink-${REF_NAME//\//-}-macos-universal"
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           mkdir -p pkgroot/Applications
           ditto "dist/$name/InputLink.app" pkgroot/Applications/InputLink.app
@@ -172,7 +196,7 @@ jobs:
 
   publish:
     needs: [linux, windows, macos]
-    if: startsWith(github.ref, 'refs/tags/')
+    if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -185,6 +209,7 @@ jobs:
         run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.REF_NAME }}
           files: dist/*
           generate_release_notes: true
           fail_on_unmatched_files: true
