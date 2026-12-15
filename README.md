@@ -262,7 +262,7 @@ funcionar ahí y en el host queda suelto (sin botones apretados).
 
 ### Mouse en juegos (host Windows, prueba)
 
-Si en algún juego (por ejemplo FiveM) la cámara gira sola o el cursor salta a
+Si en algún juego la cámara gira sola o el cursor salta a
 una esquina, activá **«Mouse compatible»** en la pantalla del host (o
 `compat_mouse = true` en `[host]`). Manda el movimiento como lo haría un mouse
 común, en pasos chicos, en vez de un solo movimiento grande. Se aplica al

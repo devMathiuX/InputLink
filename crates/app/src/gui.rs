@@ -719,7 +719,7 @@ impl HostUi {
                 });
                 ui.label(
                     RichText::new(
-                        "Si en algún juego (por ejemplo FiveM) la cámara gira sola o el cursor salta a una esquina, probá activar esto. Se aplica al instante.",
+                        "Si en algún juego la cámara gira sola o el cursor salta a una esquina, probá activar esto. Se aplica al instante.",
                     )
                     .color(TEXT_2),
                 );
