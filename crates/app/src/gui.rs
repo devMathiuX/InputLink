@@ -34,7 +34,9 @@ pub fn run(cfg: Config, cfg_path: PathBuf, logs: LogBuffer) -> Result<(), AnyErr
         viewport: egui::ViewportBuilder::default()
             .with_title("InputLink")
             .with_inner_size([640.0, 860.0])
-            .with_min_inner_size([520.0, 560.0]),
+            .with_min_inner_size([520.0, 560.0])
+            .with_app_id("inputlink")
+            .with_icon(app_icon()),
         ..Default::default()
     };
     eframe::run_native(
@@ -46,6 +48,13 @@ pub fn run(cfg: Config, cfg_path: PathBuf, logs: LogBuffer) -> Result<(), AnyErr
         }),
     )
     .map_err(|e| -> AnyError { format!("no se pudo abrir la ventana: {e}").into() })
+}
+
+/// Window/taskbar icon (the installers use the same artwork from
+/// `packaging/icons/`).
+fn app_icon() -> Arc<egui::IconData> {
+    let png = include_bytes!("../assets/icon-256.png");
+    Arc::new(eframe::icon_data::from_png_bytes(png).unwrap_or_default())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -65,6 +74,8 @@ struct App {
     dir: PathBuf,
     logs: LogBuffer,
     screen: Screen,
+    #[cfg(feature = "updates")]
+    update: crate::gui_update::UpdateUi,
 }
 
 /// Present in the state dir while "Mouse compatible" is on.
@@ -94,6 +105,8 @@ fn save_role(dir: &std::path::Path, r: Option<Role>) {
 impl App {
     fn new(cfg: Config, dir: PathBuf, logs: LogBuffer) -> Self {
         let mut app = Self {
+            #[cfg(feature = "updates")]
+            update: crate::gui_update::UpdateUi::start(cfg.general.check_updates),
             cfg,
             dir,
             logs,
@@ -136,6 +149,8 @@ impl eframe::App for App {
                     log_ui(ui, &self.logs);
                 });
             });
+        #[cfg(feature = "updates")]
+        self.update.ui(ui.ctx());
         if let Some(r) = choose {
             self.open(r);
         }
@@ -373,7 +388,7 @@ impl PermUi {
 /// `webbrowser` crate, which on Windows rebuilds the browser's command line
 /// from the registry and failed on real machines; the shell handlers below
 /// are what Explorer, Finder and file managers use.
-fn open_link(url: &str) {
+pub(crate) fn open_link(url: &str) {
     use std::process::Command;
     #[cfg(target_os = "windows")]
     let r = Command::new("rundll32")

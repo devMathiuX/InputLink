@@ -8,6 +8,7 @@
 log_level = "info"          # error | warn | info | debug | trace (RUST_LOG tiene prioridad)
 realtime_priority = true     # SCHED_FIFO / TIME_CRITICAL si hay permisos
 ultra_low_latency = false    # busy-poll: menor latencia, un núcleo al 100 %
+check_updates = true         # al abrir, la app avisa si hay una versión nueva
 
 # ---------------------------------------------------------------- HOST ---
 [host]

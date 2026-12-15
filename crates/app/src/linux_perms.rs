@@ -77,7 +77,7 @@ mod imp {
     }
 
     /// Effective UID 0, read from `/proc` (no `unsafe`, no extra crate).
-    fn is_root() -> bool {
+    pub fn is_root() -> bool {
         std::fs::read_to_string("/proc/self/status")
             .ok()
             .and_then(|s| {
@@ -132,9 +132,14 @@ mod imp {
     pub fn fix() -> Result<(), String> {
         Ok(())
     }
+
+    /// Not Linux: not used.
+    pub fn is_root() -> bool {
+        false
+    }
 }
 
-pub use imp::{access, fix};
+pub use imp::{access, fix, is_root};
 
 #[cfg(test)]
 mod tests {

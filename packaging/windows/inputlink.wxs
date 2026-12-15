@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Windows installer (WiX Toolset 5, `wix build`). Built by
+  .github/workflows/release.yml:
+
+    wix build packaging/windows/inputlink.wxs -arch x64 \
+      -d Version=X.Y.Z -d BinDir=target\release -d IconFile=packaging\icons\inputlink.ico \
+      -o inputlink-vX.Y.Z-windows-x86_64.msi
+
+  Installs to Program Files\InputLink, adds that folder to the system PATH
+  (so `inputlink` works in any terminal), and creates Start menu and desktop
+  shortcuts to the app. A newer .msi replaces an older one in place
+  (MajorUpgrade, same UpgradeCode): this is what the in-app updater runs.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="InputLink"
+           Manufacturer="InputLink"
+           Version="$(var.Version)"
+           UpgradeCode="F56E394F-EA69-4528-AB3D-2A1E5EDF20BE"
+           Scope="perMachine"
+           Compressed="yes">
+    <MajorUpgrade DowngradeErrorMessage="Ya hay una versión más nueva de InputLink instalada." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="AppIcon" SourceFile="$(var.IconFile)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/devMathiuX/InputLink" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/devMathiuX/InputLink/issues" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="InputLink">
+        <Component Id="GuiExe">
+          <File Id="GuiExeFile" Source="$(var.BinDir)\inputlink-gui.exe" KeyPath="yes" />
+        </Component>
+        <Component Id="CliExe">
+          <File Id="CliExeFile" Source="$(var.BinDir)\inputlink.exe" KeyPath="yes" />
+        </Component>
+        <Component Id="PathEntry">
+          <Environment Id="PathEnv" Name="PATH" Value="[INSTALLFOLDER]"
+                       Action="set" Part="last" System="yes" Permanent="no" />
+          <RegistryValue Root="HKLM" Key="Software\InputLink" Name="InPath"
+                         Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenuShortcut">
+        <Shortcut Id="StartMenuLink" Name="InputLink"
+                  Description="Usá el teclado y el mouse de una computadora en otra"
+                  Target="[INSTALLFOLDER]inputlink-gui.exe"
+                  WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" />
+        <RegistryValue Root="HKLM" Key="Software\InputLink" Name="StartMenuShortcut"
+                       Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder">
+      <Component Id="DesktopShortcut">
+        <Shortcut Id="DesktopLink" Name="InputLink"
+                  Description="Usá el teclado y el mouse de una computadora en otra"
+                  Target="[INSTALLFOLDER]inputlink-gui.exe"
+                  WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" />
+        <RegistryValue Root="HKLM" Key="Software\InputLink" Name="DesktopShortcut"
+                       Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="InputLink">
+      <ComponentRef Id="GuiExe" />
+      <ComponentRef Id="CliExe" />
+      <ComponentRef Id="PathEntry" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="DesktopShortcut" />
+    </Feature>
+  </Package>
+</Wix>

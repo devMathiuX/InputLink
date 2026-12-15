@@ -61,28 +61,45 @@ usarlo desde la línea de comandos o para ajustar detalles.
 
 ### Descarga (recomendado)
 
-Bajá el archivo de tu sistema desde
+Bajá el instalador de tu sistema desde
 **[Releases](https://github.com/devMathiuX/InputLink/releases/latest)**:
 
-| Sistema | Archivo |
-|---|---|
-| Windows 10/11 (x64) | `inputlink-vX.Y.Z-windows-x86_64.zip` |
-| macOS 11+ (Intel y Apple Silicon) | `inputlink-vX.Y.Z-macos-universal.zip` |
-| Debian/Ubuntu (x64 / ARM64) | `inputlink_X.Y.Z-1_amd64.deb` / `..._arm64.deb` |
-| Otras distros Linux (x64 / ARM64) | `inputlink-vX.Y.Z-linux-x86_64.tar.gz` / `...-linux-aarch64.tar.gz` |
+| Sistema | Instalador | Portable (sin instalar) |
+|---|---|---|
+| Windows 10/11 (x64) | `inputlink-vX.Y.Z-windows-x86_64.msi` | `...-windows-x86_64.zip` |
+| macOS 11+ (Intel y Apple Silicon) | `inputlink-vX.Y.Z-macos-universal.pkg` | `...-macos-universal.zip` |
+| Debian/Ubuntu (x64 / ARM64) | `inputlink_X.Y.Z-1_amd64.deb` / `..._arm64.deb` | |
+| Fedora (x64 / ARM64) | `inputlink-X.Y.Z-1.x86_64.rpm` / `....aarch64.rpm` | |
+| Otras distros Linux (x64 / ARM64) | | `inputlink-vX.Y.Z-linux-x86_64.tar.gz` / `...-linux-aarch64.tar.gz` |
 
 `SHA256SUMS.txt` tiene los hashes para verificar la descarga.
 
-* **Windows:** descomprimí el `.zip` y abrí `InputLink.exe` (la app). La
-  versión de consola está en `linea-de-comandos\inputlink.exe`.
-* **macOS:** descomprimí el `.zip` y abrí `InputLink.app` (podés moverla a
-  Aplicaciones). La versión de consola está dentro:
-  `InputLink.app/Contents/MacOS/inputlink`.
-* **Debian/Ubuntu:** `sudo apt install ./inputlink_*_amd64.deb`. Aparece
-  **InputLink** en el menú de aplicaciones; en consola, `inputlink`.
+Con el instalador, InputLink queda como cualquier otra aplicación: aparece en
+el menú Inicio / Aplicaciones / menú del escritorio, y en una terminal alcanza
+con escribir **`inputlink`** para abrirla (`inputlink --help` para la consola).
+
+* **Windows:** abrí el `.msi`. Instala en `Program Files\InputLink`, crea
+  accesos directos en el menú Inicio y el escritorio, y agrega `inputlink` al
+  PATH (abrí una terminal nueva después de instalar). Se desinstala desde
+  *Configuración → Aplicaciones*.
+* **macOS:** abrí el `.pkg`. Instala `InputLink.app` en Aplicaciones y el
+  comando `inputlink` en `/usr/local/bin`.
+* **Debian/Ubuntu:** `sudo apt install ./inputlink_*_amd64.deb` (o doble clic).
+* **Fedora:** `sudo dnf install ./inputlink-*.x86_64.rpm` (o doble clic).
 * **Otras distros:** `tar xzf inputlink-*.tar.gz && cd inputlink-*/ && ./inputlink-gui`
   (la app necesita `libxkbcommon-x11` y OpenGL, presentes en cualquier
   escritorio). En consola, `./inputlink`.
+
+### Actualizaciones
+
+Al abrirse, la app se fija en GitHub si hay una versión nueva. Si la hay,
+muestra un aviso con **Actualizar ahora**: descarga el instalador, lo
+verifica contra `SHA256SUMS.txt` y lo ejecuta (en Windows pide permiso de
+administrador una vez y la app se vuelve a abrir sola; en Linux pide la
+contraseña; en macOS se abre el instalador). Las copias portables solo
+muestran el aviso con el enlace de descarga. Desde la consola:
+`inputlink actualizar` (o `inputlink actualizar --solo-ver`). Para no buscar
+actualizaciones, poné `check_updates = false` en `[general]`.
 
 Después seguí con [Permisos](#permisos-por-sistema-operativo).
 
@@ -106,13 +123,14 @@ o Xcode CLT), que usa el backend criptográfico `ring`.
 ```sh
 git clone https://github.com/devMathiuX/InputLink && cd InputLink
 cargo build --release
+./target/release/inputlink             # app (también: inputlink-gui, inputlink gui)
 ./target/release/inputlink --help      # consola
-./target/release/inputlink-gui         # app (también: inputlink gui)
 ```
 
 Sin la app (sin dependencias gráficas): `cargo build --release --no-default-features --features fast-crypto`.
 
-Sin compilador C: `cargo build --release --no-default-features` usa el
+Sin compilador C: `cargo build --release --no-default-features` (sin app ni
+actualizaciones automáticas, que usan `ring` para HTTPS) usa el
 ChaCha20 en Rust puro de `snow`. Es unas 6 veces más lento por paquete
 (~1,2 µs), pero sigue siendo despreciable frente a la red.
 

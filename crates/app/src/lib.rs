@@ -14,6 +14,8 @@ pub mod firewall;
 pub mod gui;
 #[cfg(feature = "gui")]
 pub mod gui_theme;
+#[cfg(all(feature = "gui", feature = "updates"))]
+mod gui_update;
 pub mod host;
 pub mod inject_worker;
 pub mod linux_perms;
@@ -24,6 +26,8 @@ pub mod pads;
 pub mod run;
 pub mod service;
 pub mod trust;
+#[cfg(feature = "updates")]
+pub mod update;
 
 /// Entry point of the graphical app (`inputlink-gui`, `inputlink gui`).
 #[cfg(feature = "gui")]
