@@ -54,7 +54,7 @@ jobs:
       - name: tarball
         shell: bash
         run: |
-          name="inputlink-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}"
+          name="inputlink-${GITHUB_REF_NAME//\//-}-linux-${{ matrix.arch }}"
           mkdir -p "dist/$name"
           cp target/release/inputlink target/release/inputlink-gui README.md config.example.toml \
              packaging/linux/70-inputlink.rules packaging/linux/inputlink.desktop "dist/$name/"
@@ -87,7 +87,9 @@ jobs:
       - name: zip
         shell: pwsh
         run: |
-          $name = "inputlink-$env:GITHUB_REF_NAME-windows-x86_64"
+          # Manual runs use the branch name, which may contain "/".
+          $ref = $env:GITHUB_REF_NAME -replace '/', '-'
+          $name = "inputlink-$ref-windows-x86_64"
           New-Item -ItemType Directory -Force "dist/$name/linea-de-comandos" | Out-Null
           # Double-click app at the top; the CLI in a subfolder (same name
           # differing only in case would clash on Windows).
@@ -101,7 +103,7 @@ jobs:
           # WiX 5 pinned: v7 blocks every command until its maintenance-fee
           # EULA is accepted.
           dotnet tool install --global wix --version 5.0.2
-          $ref = "$env:GITHUB_REF_NAME"
+          $ref = $env:GITHUB_REF_NAME -replace '/', '-'
           # Manual runs (workflow_dispatch) have a branch name, not a tag.
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches.Groups[1].Value
           wix build packaging/windows/inputlink.wxs -arch x64 `
@@ -129,7 +131,7 @@ jobs:
       - run: cargo build --release --locked -p inputlink --target x86_64-apple-darwin
       - name: InputLink.app (universal) + CLI, ad-hoc signature
         run: |
-          name="inputlink-${GITHUB_REF_NAME}-macos-universal"
+          name="inputlink-${GITHUB_REF_NAME//\//-}-macos-universal"
           app="dist/$name/InputLink.app"
           mkdir -p "$app/Contents/MacOS"
           for b in inputlink inputlink-gui; do
@@ -137,7 +139,7 @@ jobs:
               target/aarch64-apple-darwin/release/$b \
               target/x86_64-apple-darwin/release/$b
           done
-          version="${GITHUB_REF_NAME#v}"
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           sed "s|<string>0.1.0</string>|<string>${version}</string>|" packaging/macos/Info.plist > "$app/Contents/Info.plist"
           mkdir -p "$app/Contents/Resources"
           cp packaging/icons/inputlink.icns "$app/Contents/Resources/inputlink.icns"
@@ -149,7 +151,7 @@ jobs:
           (cd dist && ditto -c -k --keepParent "$name" "$name.zip")
       - name: .pkg (installs to /Applications + `inputlink` in /usr/local/bin)
         run: |
-          name="inputlink-${GITHUB_REF_NAME}-macos-universal"
+          name="inputlink-${GITHUB_REF_NAME//\//-}-macos-universal"
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           mkdir -p pkgroot/Applications
           ditto "dist/$name/InputLink.app" pkgroot/Applications/InputLink.app
