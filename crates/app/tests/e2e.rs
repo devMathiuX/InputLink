@@ -48,6 +48,7 @@ fn wait_for(mut f: impl FnMut() -> bool) -> bool {
 
 struct Rig {
     rec: RecordingInjector,
+    addr: std::net::SocketAddr,
     stop: Arc<AtomicBool>,
     host: Option<std::thread::JoinHandle<()>>,
     link: Option<ClientLink>,
@@ -55,28 +56,34 @@ struct Rig {
     pipe: Pipeline,
 }
 
+fn spawn_host(
+    sock: UdpSocket,
+    stop: &Arc<AtomicBool>,
+    rec: &RecordingInjector,
+) -> std::thread::JoinHandle<()> {
+    let stop = Arc::clone(stop);
+    let rec = rec.clone();
+    std::thread::spawn(move || {
+        let mut side = HostSide::new(rec);
+        let st = HostStatus::default();
+        run_host(
+            &sock,
+            &mut NullAcceptor,
+            HostOptions::default(),
+            &mut side,
+            &stop,
+            &st,
+        )
+        .unwrap();
+    })
+}
+
 fn rig(cfg: ClientCfg) -> Rig {
     let rec = RecordingInjector::default();
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = sock.local_addr().unwrap();
     let stop = Arc::new(AtomicBool::new(false));
-    let host = {
-        let stop = Arc::clone(&stop);
-        let rec = rec.clone();
-        std::thread::spawn(move || {
-            let mut side = HostSide::new(rec);
-            let st = HostStatus::default();
-            run_host(
-                &sock,
-                &mut NullAcceptor,
-                HostOptions::default(),
-                &mut side,
-                &stop,
-                &st,
-            )
-            .unwrap();
-        })
-    };
+    let host = spawn_host(sock, &stop, &rec);
     let link = ClientLink::start(
         UdpSocket::bind("127.0.0.1:0").unwrap(),
         vec![addr],
@@ -91,6 +98,7 @@ fn rig(cfg: ClientCfg) -> Rig {
     let pipe = Pipeline::new(&cfg, Arc::clone(&ctl), link.sender(), st).unwrap();
     Rig {
         rec,
+        addr,
         stop,
         host: Some(host),
         link: Some(link),
@@ -105,6 +113,14 @@ impl Rig {
         if let Some(h) = self.host.take() {
             h.join().unwrap();
         }
+    }
+
+    /// Bring the host back on the same address (e.g. after a network drop).
+    fn restart_host(&mut self) {
+        self.stop_host();
+        self.stop = Arc::new(AtomicBool::new(false));
+        let sock = UdpSocket::bind(self.addr).unwrap();
+        self.host = Some(spawn_host(sock, &self.stop, &self.rec));
     }
 }
 
@@ -265,6 +281,53 @@ fn link_loss_returns_control_locally() {
     assert!(!r.pipe.state().remote, "must go local after link loss");
     assert!(!r.ctl.grab());
     assert!(t0.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn control_returns_to_host_after_reconnect() {
+    let mut r = rig(ClientCfg::default());
+    chord(&mut r.pipe, &["lctrl", "lalt", "space"]);
+    assert!(r.pipe.state().remote);
+    r.stop_host();
+    let t0 = Instant::now();
+    while r.pipe.state().remote && t0.elapsed() < Duration::from_secs(5) {
+        r.pipe.on_idle();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!r.pipe.state().remote, "must go local after link loss");
+    // Keys still coming from the game right after the drop don't cancel it.
+    r.pipe.on_event(key("w", true));
+    r.pipe.on_event(key("w", false));
+    r.restart_host();
+    let t0 = Instant::now();
+    while !r.pipe.state().remote && t0.elapsed() < Duration::from_secs(6) {
+        r.pipe.on_idle();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(r.pipe.state().remote, "control must go back to the host");
+    assert!(r.ctl.grab());
+}
+
+#[test]
+fn toggle_while_offline_cancels_auto_return() {
+    let mut r = rig(ClientCfg::default());
+    chord(&mut r.pipe, &["lctrl", "lalt", "space"]);
+    r.stop_host();
+    let t0 = Instant::now();
+    while r.pipe.state().remote && t0.elapsed() < Duration::from_secs(5) {
+        r.pipe.on_idle();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Hotkey while offline: stays local (no link) and drops the auto-return.
+    chord(&mut r.pipe, &["lctrl", "lalt", "space"]);
+    chord(&mut r.pipe, &["lctrl", "lalt", "space"]);
+    r.restart_host();
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(3) {
+        r.pipe.on_idle();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!r.pipe.state().remote);
 }
 
 /// Absolute mode: pushing the local cursor into the right edge enters the

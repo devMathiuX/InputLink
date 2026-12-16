@@ -9,6 +9,8 @@
 //!   so the local OS never misses a key-up.
 //! * If the link is down for more than [`OFFLINE_RELEASE`] while remote, input
 //!   returns to local automatically (never leave the user without a keyboard).
+//!   If the link comes back within [`RESUME_WINDOW`], control goes back to the
+//!   host by itself, unless the user took over locally meanwhile.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,6 +30,11 @@ use crate::config::{ClientCfg, Edge};
 
 /// Auto-return to local after this long without a connection.
 pub const OFFLINE_RELEASE: Duration = Duration::from_millis(1000);
+/// After a link drop took control away, how long a reconnection still gives
+/// it back to the host automatically.
+pub const RESUME_WINDOW: Duration = Duration::from_secs(30);
+/// Local key presses right after the drop don't cancel the return.
+const RESUME_GRACE: Duration = Duration::from_secs(5);
 /// Sensitivity range exposed to users (spec: 0.1–10).
 pub const SENS_MIN: f64 = 0.1;
 /// Upper sensitivity bound.
@@ -172,6 +179,11 @@ pub struct Pipeline {
     local_pressed: PressedState,
     seen_gen: u64,
     offline_since: Option<Instant>,
+    /// Link state seen at the last housekeeping (to log transitions).
+    was_up: bool,
+    /// Control was lost to a link drop: take it back if the link returns
+    /// before this instant (and the user did not take over locally).
+    resume_until: Option<Instant>,
     hosts: usize,
     // Absolute mode: virtual cursor on the host screen.
     vpos: (f64, f64),
@@ -212,6 +224,8 @@ impl Pipeline {
             local_pressed: PressedState::new(),
             seen_gen: 0,
             offline_since: None,
+            was_up: false,
+            resume_until: None,
             hosts: cfg.hosts.len(),
             vpos: (0.5, 0.5),
             edge_switch: cfg.screens.edge_switch,
@@ -374,6 +388,13 @@ impl Pipeline {
     }
 
     fn action_inner(&mut self, a: Action) {
+        // Any explicit command overrides the automatic return to the host.
+        if !matches!(
+            a,
+            Action::ToggleMode | Action::ToggleLock | Action::SensUp | Action::SensDown
+        ) {
+            self.resume_until = None;
+        }
         match a {
             Action::Panic => self.panic_release(),
             Action::Toggle => {
@@ -448,6 +469,33 @@ impl Pipeline {
 
     fn housekeeping(&mut self) {
         let connected = self.link.is_up();
+        if connected != self.was_up {
+            self.was_up = connected;
+            if connected {
+                info!("conectado al host");
+            } else {
+                let err = self
+                    .link
+                    .last_error
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .unwrap_or_default();
+                warn!(error = %err, "se cortó la conexión con el host: reintentando");
+            }
+        }
+        if let Some(until) = self.resume_until {
+            if self.remote || self.pending_remote.is_some() {
+                self.resume_until = None;
+            } else if connected {
+                self.resume_until = None;
+                info!("conexión recuperada: el control vuelve al host");
+                self.go_remote();
+            } else if Instant::now() > until {
+                self.resume_until = None;
+                info!("la conexión no volvió a tiempo: el control queda en este equipo");
+            }
+        }
         // Pending switch: wait for key release and for the link.
         if let Some(since) = self.pending_remote {
             if connected && (self.local_pressed.is_empty() || since.elapsed() > PENDING_SWITCH_MAX)
@@ -473,6 +521,7 @@ impl Pipeline {
                     warn!("conexión perdida: devolviendo el control al equipo local");
                     self.offline_since = None;
                     self.leave("conexión perdida");
+                    self.resume_until = Some(Instant::now() + RESUME_WINDOW);
                 }
             }
         }
@@ -610,6 +659,16 @@ impl CaptureHandler for Pipeline {
         // Track physical key state for switch-on-release.
         if let Some(r) = ReliableEvent::from_input(&ev) {
             self.local_pressed.apply(r);
+        }
+        if let Some(until) = self.resume_until
+            && !self.remote
+            && matches!(ev, InputEvent::Key { down: true, .. })
+            && Instant::now() + RESUME_WINDOW > until + RESUME_GRACE
+        {
+            // The user is typing on this machine (past the first seconds,
+            // when keys still come from the game): don't yank control away.
+            self.resume_until = None;
+            info!("usás el teclado local: no vuelvo al host automáticamente");
         }
         let verdict = match self.matcher.feed(&ev) {
             Match::Fired(a) => {
