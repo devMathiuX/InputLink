@@ -14,7 +14,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Sender, TrySendError};
-use inputlink_core::{InputEvent, MouseMode, PressedState, ReliableEvent, SubpixelScaler};
+use inputlink_core::{
+    InputEvent, KeyCode, MouseButton, MouseMode, PressedState, ReliableEvent, SubpixelScaler,
+};
 use inputlink_hotkeys::{Hotkey, Match, Matcher};
 use inputlink_net::LinkStatus;
 use inputlink_net::TxCmd;
@@ -318,11 +320,17 @@ impl Pipeline {
 
     /// Return control to the local machine (immediate).
     pub fn go_local(&mut self) {
+        self.leave("pedido");
+    }
+
+    /// Return control to the local machine, logging why (so a "random"
+    /// switch in the user's log can be traced to its cause).
+    fn leave(&mut self, why: &str) {
         self.pending_remote = None;
         if self.remote {
             self.send(TxCmd::Reliable(ReliableEvent::ReleaseAll));
             self.send(TxCmd::Reliable(ReliableEvent::Leave));
-            info!("◀ control LOCAL");
+            info!(motivo = why, "◀ control LOCAL");
         }
         self.remote = false;
         // Wherever the cursor is now, it must leave the edge before re-arming.
@@ -336,10 +344,28 @@ impl Pipeline {
     /// Panic: unconditional release.
     pub fn panic_release(&mut self) {
         self.paused = false;
-        self.go_local();
+        self.leave("tecla de pánico");
         self.ctl.set_grab(false);
         self.ctl.set_lock_cursor(false);
         warn!("tecla de PÁNICO: grab, lock y cursor liberados");
+    }
+
+    /// Names of the keys and buttons physically held right now (for logs).
+    fn held_keys(&self) -> String {
+        let mut v: Vec<String> = (0..=u8::MAX)
+            .map(KeyCode::keyboard)
+            .filter(|&c| self.local_pressed.is_key_down(c))
+            .map(|c| {
+                c.name()
+                    .map_or_else(|| format!("{:#04x}", c.0), str::to_owned)
+            })
+            .collect();
+        for b in MouseButton::ALL {
+            if self.local_pressed.is_button_down(b) {
+                v.push(format!("{b:?}"));
+            }
+        }
+        v.join("+")
     }
 
     fn action(&mut self, a: Action) {
@@ -352,7 +378,12 @@ impl Pipeline {
             Action::Panic => self.panic_release(),
             Action::Toggle => {
                 if self.remote || self.pending_remote.is_some() {
-                    self.go_local();
+                    if self.remote {
+                        // Which keys were down when the chord fired: tells a
+                        // deliberate press from one that happened mid-game.
+                        info!(teclas = %self.held_keys(), "atajo de cambio detectado");
+                    }
+                    self.leave("atajo de cambio");
                 } else {
                     self.go_remote();
                 }
@@ -391,7 +422,7 @@ impl Pipeline {
                     info!("transmisión reanudada");
                     self.go_remote();
                 } else if self.remote {
-                    self.go_local();
+                    self.leave("pausa");
                     self.paused = true;
                     info!("transmisión en pausa");
                 }
@@ -441,7 +472,7 @@ impl Pipeline {
                 if since.elapsed() > OFFLINE_RELEASE {
                     warn!("conexión perdida: devolviendo el control al equipo local");
                     self.offline_since = None;
-                    self.go_local();
+                    self.leave("conexión perdida");
                 }
             }
         }
@@ -486,7 +517,7 @@ impl Pipeline {
         };
         self.vpos = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
         if back && self.edge_switch {
-            self.go_local();
+            self.leave("borde de pantalla");
             return;
         }
         let (nx, ny) = abs_coords(self.vpos);
@@ -626,7 +657,7 @@ impl CaptureHandler for Pipeline {
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
-        self.go_local();
+        self.leave("cliente detenido");
     }
 }
 
