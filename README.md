@@ -50,6 +50,11 @@ Diseño completo, formatos de paquete byte a byte y trade-offs en
    sensibilidad. `Ctrl+Alt+Espacio` alterna entre la máquina local y el host, y
    `Ctrl+Alt+Shift+Esc` suelta todo.
 
+En Windows, cerrar la ventana (la X) no cierra InputLink: queda en la bandeja
+del sistema, junto al reloj, y el host o el cliente siguen funcionando. Clic
+en el icono para volver a abrirla; para salir de verdad, clic derecho en el
+icono y **Salir**.
+
 En Linux, si la ventana muestra **Arreglar permisos**, tocalo y poné tu
 contraseña (una sola vez; con el `.deb` no aparece).
 

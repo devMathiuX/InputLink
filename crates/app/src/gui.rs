@@ -44,7 +44,13 @@ pub fn run(cfg: Config, cfg_path: PathBuf, logs: LogBuffer) -> Result<(), AnyErr
         options,
         Box::new(move |cc| {
             th::install(&cc.egui_ctx);
-            Ok(Box::new(App::new(cfg, dir, logs)))
+            #[allow(unused_mut)]
+            let mut app = App::new(cfg, dir, logs);
+            #[cfg(target_os = "windows")]
+            {
+                app.tray = crate::gui_tray::Tray::new(cc, &app_icon());
+            }
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| -> AnyError { format!("no se pudo abrir la ventana: {e}").into() })
@@ -76,6 +82,9 @@ struct App {
     screen: Screen,
     #[cfg(feature = "updates")]
     update: crate::gui_update::UpdateUi,
+    /// Windows: closing hides to the tray (`None` if the icon failed).
+    #[cfg(target_os = "windows")]
+    tray: Option<crate::gui_tray::Tray>,
 }
 
 /// Present in the state dir while "Mouse compatible" is on.
@@ -111,6 +120,8 @@ impl App {
             dir,
             logs,
             screen: Screen::Choose,
+            #[cfg(target_os = "windows")]
+            tray: None,
         };
         if let Some(r) = load_role(&app.dir) {
             app.open(r);
@@ -129,6 +140,10 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        #[cfg(target_os = "windows")]
+        if let Some(t) = &mut self.tray {
+            t.update(ui.ctx());
+        }
         ui.ctx().request_repaint_after(REFRESH);
         let mut back = false;
         let mut choose = None;
