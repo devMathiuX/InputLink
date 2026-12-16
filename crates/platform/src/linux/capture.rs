@@ -7,6 +7,11 @@
 //!   `REL_WHEEL` is used ×120 only on devices without hi-res support.
 //! * Grab = `EVIOCGRAB` on every device: nothing reaches X11/Wayland. The
 //!   kernel drops the grab automatically when the fd is closed (crash-safe).
+//! * Keys reported down are tracked per device. If the kernel buffer overflows
+//!   (`SYN_DROPPED`) the state is re-read from the device, and if a device
+//!   disappears its held keys are released: a lost key-up must never leave a
+//!   modifier "held" in the hotkey matcher (ctrl+alt stuck turns a plain
+//!   space into the switch chord).
 
 use std::io;
 use std::os::fd::AsRawFd;
@@ -35,6 +40,39 @@ struct Acc {
     dy: i32,
     wv: i32,
     wh: i32,
+    /// evdev key codes we reported as down (bit per code, up to `KEY_MAX`).
+    down: KeyBits,
+    /// Between `SYN_DROPPED` and the next `SYN_REPORT`: discard events.
+    dropping: bool,
+    /// Re-read the key state from the device once the iterator is done.
+    resync: bool,
+}
+
+const SYN_REPORT: u16 = 0;
+const SYN_DROPPED: u16 = 3;
+
+/// Bitset over evdev key codes (`KEY_MAX` = 0x2ff).
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+struct KeyBits([u64; 12]);
+
+impl KeyBits {
+    fn set(&mut self, code: u16, on: bool) {
+        let i = usize::from(code);
+        if let Some(w) = self.0.get_mut(i / 64) {
+            if on {
+                *w |= 1 << (i % 64);
+            } else {
+                *w &= !(1 << (i % 64));
+            }
+        }
+    }
+
+    fn iter(self) -> impl Iterator<Item = u16> {
+        (0..self.0.len() * 64).filter_map(move |i| {
+            let on = self.0.get(i / 64).is_some_and(|w| w & (1 << (i % 64)) != 0);
+            if on { u16::try_from(i).ok() } else { None }
+        })
+    }
 }
 
 struct Dev {
@@ -253,11 +291,31 @@ fn pump(d: &mut Dev, handler: &mut dyn CaptureHandler) -> bool {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 warn!(device = %name, "dispositivo perdido: {e}");
+                // Its key-ups will never come: release what it held.
+                release_held(d, handler, |_| false);
                 return false;
             }
         };
         for ev in events {
             let (ty, code, value) = (ev.event_type(), ev.code(), ev.value());
+            if ty == EventType::SYNCHRONIZATION && code == SYN_DROPPED {
+                warn!(device = %name, "eventos perdidos (SYN_DROPPED): resincronizando teclas");
+                d.dropping = true;
+                d.dx = 0;
+                d.dy = 0;
+                d.wv = 0;
+                d.wh = 0;
+                continue;
+            }
+            if d.dropping {
+                // Kernel docs: drop everything up to and including the next
+                // SYN_REPORT, then query the device state.
+                if ty == EventType::SYNCHRONIZATION && code == SYN_REPORT {
+                    d.dropping = false;
+                    d.resync = true;
+                }
+                continue;
+            }
             match ty {
                 EventType::RELATIVE => match Rel(code) {
                     Rel::REL_X => d.dx = d.dx.wrapping_add(value),
@@ -275,15 +333,41 @@ fn pump(d: &mut Dev, handler: &mut dyn CaptureHandler) -> bool {
                     }
                     flush_motion(d, handler);
                     let down = value != 0;
-                    if let Some(button) = button_from_evdev(code) {
-                        handler.on_event(InputEvent::Button { button, down });
-                    } else if let Some(code) = keymap::from_evdev(code) {
-                        handler.on_event(InputEvent::Key { code, down });
-                    }
+                    d.down.set(code, down);
+                    emit_key(handler, code, down);
                 }
-                EventType::SYNCHRONIZATION if code == 0 => flush_motion(d, handler),
+                EventType::SYNCHRONIZATION if code == SYN_REPORT => flush_motion(d, handler),
                 _ => {}
             }
+        }
+        if d.resync {
+            d.resync = false;
+            match dev.get_key_state() {
+                Ok(now) => release_held(d, handler, |c| now.contains(EvKey(c))),
+                Err(e) => {
+                    warn!(device = %name, "no se pudo leer el estado de teclas: {e}");
+                    release_held(d, handler, |_| false);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn emit_key(handler: &mut dyn CaptureHandler, code: u16, down: bool) {
+    if let Some(button) = button_from_evdev(code) {
+        handler.on_event(InputEvent::Button { button, down });
+    } else if let Some(code) = keymap::from_evdev(code) {
+        handler.on_event(InputEvent::Key { code, down });
+    }
+}
+
+/// Emit a key-up for every key we reported down that `still_down` denies.
+fn release_held(d: &mut Acc, handler: &mut dyn CaptureHandler, still_down: impl Fn(u16) -> bool) {
+    for code in d.down.iter() {
+        if !still_down(code) {
+            d.down.set(code, false);
+            emit_key(handler, code, false);
         }
     }
 }
@@ -360,5 +444,66 @@ impl InputCapture for EvdevCapture {
 impl Drop for EvdevCapture {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::Verdict;
+
+    #[derive(Default)]
+    struct Rec(Vec<InputEvent>);
+    impl CaptureHandler for Rec {
+        fn on_event(&mut self, ev: InputEvent) -> Verdict {
+            self.0.push(ev);
+            Verdict::Pass
+        }
+    }
+
+    fn key(code: u16, down: bool) -> InputEvent {
+        InputEvent::Key {
+            code: keymap::from_evdev(code).unwrap(),
+            down,
+        }
+    }
+
+    #[test]
+    fn keybits_set_iter() {
+        let mut b = KeyBits::default();
+        for c in [0, 29, 56, 0x110, 0x2ff] {
+            b.set(c, true);
+        }
+        b.set(0, false);
+        b.set(0x300, true); // past KEY_MAX: ignored
+        assert_eq!(b.iter().collect::<Vec<_>>(), vec![29, 56, 0x110, 0x2ff]);
+    }
+
+    #[test]
+    fn lost_key_ups_are_released() {
+        // ctrl (29) + alt (56) + left button held; after a SYN_DROPPED the
+        // device says only alt is still down.
+        let mut acc = Acc::default();
+        for c in [29, 56, EvKey::BTN_LEFT.code()] {
+            acc.down.set(c, true);
+        }
+        let mut rec = Rec::default();
+        release_held(&mut acc, &mut rec, |c| c == 56);
+        assert_eq!(
+            rec.0,
+            vec![
+                key(29, false),
+                InputEvent::Button {
+                    button: MouseButton::Left,
+                    down: false
+                },
+            ]
+        );
+        // Device gone: release the rest.
+        rec.0.clear();
+        release_held(&mut acc, &mut rec, |_| false);
+        assert_eq!(rec.0, vec![key(56, false)]);
+        assert_eq!(acc.down, KeyBits::default());
     }
 }

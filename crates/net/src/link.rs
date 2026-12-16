@@ -471,6 +471,12 @@ impl<C: Connector> TxThread<'_, C> {
                 SessionEnd::Shutdown => return,
                 SessionEnd::SwitchHost(n) => self.current = usize::from(n),
                 SessionEnd::Timeout => {
+                    if let Ok(mut g) = self.status.last_error.lock() {
+                        *g = Some(format!(
+                            "el host dejó de responder (más de {} ms sin paquetes)",
+                            self.opts.timing.timeout_us / 1000
+                        ));
+                    }
                     self.status.state.store(state::BACKOFF, Ordering::Release);
                     if let Some(SessionEnd::Shutdown) = self.wait_offline(backoff) {
                         return;
