@@ -110,6 +110,14 @@ sha2 = { version = "0.11", optional = true }
 # SIGINT/SIGTERM/SIGHUP on Unix and SetConsoleCtrlHandler on Windows.
 ctrlc = { version = "3.5", features = ["termination"] }
 
+# Windows: closing the window hides it to the notification area (tray). Only
+# built for Windows; tray-icon uses the Win32 Shell_NotifyIcon API and the
+# message loop winit already runs on the main thread.
+[target.'cfg(target_os = "windows")'.dependencies]
+tray-icon = { version = "0.28", default-features = false }
+raw-window-handle = "0.6"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
 [build-dependencies]
 # Icon + version info in the Windows .exe (build.rs; only used for Windows
 # targets).

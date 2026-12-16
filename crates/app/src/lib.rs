@@ -14,6 +14,8 @@ pub mod firewall;
 pub mod gui;
 #[cfg(feature = "gui")]
 pub mod gui_theme;
+#[cfg(all(feature = "gui", target_os = "windows"))]
+mod gui_tray;
 #[cfg(all(feature = "gui", feature = "updates"))]
 mod gui_update;
 pub mod host;
